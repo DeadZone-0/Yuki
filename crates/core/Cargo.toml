@@ -2,3 +2,7 @@
 name = "yuki-core"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+rand = { version = "0.9", default-features = false }
+rand_pcg = "0.9"
