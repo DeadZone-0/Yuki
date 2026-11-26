@@ -1,0 +1,4 @@
+[package]
+name = "yuki-core"
+version.workspace = true
+edition.workspace = true

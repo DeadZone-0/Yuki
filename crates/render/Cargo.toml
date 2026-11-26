@@ -1,0 +1,4 @@
+[package]
+name = "yuki-render"
+version.workspace = true
+edition.workspace = true

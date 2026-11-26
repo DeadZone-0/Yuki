@@ -1,0 +1,4 @@
+[package]
+name = "yuki-platform-kde"
+version.workspace = true
+edition.workspace = true

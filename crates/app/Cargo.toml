@@ -1,0 +1,22 @@
+[package]
+name = "yuki"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+hyprland = ["dep:yuki-platform-hyprland"]
+kde = ["dep:yuki-platform-kde"]
+macos = ["dep:yuki-platform-macos"]
+
+[dependencies]
+yuki-core = { path = "../core" }
+yuki-render = { path = "../render" }
+yuki-platform = { path = "../platform" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+yuki-platform-hyprland = { path = "../platform-hyprland", optional = true }
+yuki-platform-kde = { path = "../platform-kde", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+yuki-platform-macos = { path = "../platform-macos", optional = true }

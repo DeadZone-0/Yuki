@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/render",
+    "crates/platform",
+    "crates/platform-hyprland",
+    "crates/platform-kde",
+    "crates/platform-macos",
+    "crates/app",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"

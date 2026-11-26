@@ -1,0 +1,4 @@
+[package]
+name = "yuki-platform"
+version.workspace = true
+edition.workspace = true
