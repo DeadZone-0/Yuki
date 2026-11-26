@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
 wgpu.workspace = true

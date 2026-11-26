@@ -41,7 +41,7 @@ use smithay_client_toolkit::{
 };
 use wayland_backend::client::{Backend, WaylandError};
 use yuki_platform::{MonitorId, MonitorInfo, OverlayHost, Rect};
-use yuki_render::{DotSurface, Gpu};
+use yuki_render::{FlakeInstance, FlakeRenderer, Gpu};
 
 const SCALE_UNIT: u32 = 120;
 
@@ -69,7 +69,14 @@ pub enum Error {
     Flush(#[from] WaylandError),
 }
 
-pub fn run() -> Result<(), Error> {
+pub trait FlakeSource {
+    fn frame(&mut self, size: (u32, u32)) -> &[FlakeInstance];
+}
+
+pub fn run(
+    flake_count: u32,
+    new_snow: impl Fn(MonitorId) -> Box<dyn FlakeSource> + 'static,
+) -> Result<(), Error> {
     let connection = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init(&connection)?;
     let qh = queue.handle();
@@ -100,6 +107,8 @@ pub fn run() -> Result<(), Error> {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         }),
         gpu: None,
+        flake_count,
+        new_snow: Box::new(new_snow),
         overlays: Vec::new(),
         backend: connection.backend(),
         qh,
@@ -124,6 +133,8 @@ struct WaylandHost {
     registry: RegistryState,
     instance: wgpu::Instance,
     gpu: Option<Gpu>,
+    flake_count: u32,
+    new_snow: Box<dyn Fn(MonitorId) -> Box<dyn FlakeSource>>,
     overlays: Vec<Overlay>,
     backend: Backend,
     qh: QueueHandle<Self>,
@@ -132,7 +143,8 @@ struct WaylandHost {
 }
 
 struct Overlay {
-    target: DotSurface,
+    target: FlakeRenderer,
+    snow: Box<dyn FlakeSource>,
     layer: LayerSurface,
     output: WlOutput,
     viewport: Option<(WpFractionalScaleV1, WpViewport)>,
@@ -213,7 +225,11 @@ impl OverlayHost for WaylandHost {
         if self.gpu.is_none() {
             self.gpu = Some(pollster::block_on(Gpu::new(&self.instance, &target))?);
         }
-        let target = self.gpu.as_ref().unwrap().attach(target)?;
+        let target = self
+            .gpu
+            .as_ref()
+            .unwrap()
+            .attach(target, self.flake_count)?;
         let viewport = self
             .fractional_scaling
             .as_ref()
@@ -227,6 +243,7 @@ impl OverlayHost for WaylandHost {
         layer.commit();
         Ok(Overlay {
             target,
+            snow: (self.new_snow)(monitor.id),
             layer,
             output,
             viewport,
@@ -254,7 +271,7 @@ impl WaylandHost {
         }
         if let Some(gpu) = &self.gpu {
             for overlay in &mut self.overlays {
-                if let Err(error) = overlay.draw(gpu, &self.qh) {
+                if let Err(error) = overlay.draw(gpu, &self.qh, self.flake_count != 0) {
                     self.fail(error.into());
                     break;
                 }
@@ -264,14 +281,19 @@ impl WaylandHost {
 }
 
 impl Overlay {
-    fn draw(&mut self, gpu: &Gpu, qh: &QueueHandle<WaylandHost>) -> Result<(), yuki_render::Error> {
+    fn draw(
+        &mut self,
+        gpu: &Gpu,
+        qh: &QueueHandle<WaylandHost>,
+        animate: bool,
+    ) -> Result<(), yuki_render::Error> {
         let Some(size) = self.configured_size else {
             return Ok(());
         };
         let scale = self
             .fractional_scale
             .unwrap_or(self.integer_scale * SCALE_UNIT);
-        if self.frame_pending || self.last_frame == Some((size, scale)) {
+        if self.frame_pending || (!animate && self.last_frame == Some((size, scale))) {
             return Ok(());
         }
 
@@ -284,19 +306,24 @@ impl Overlay {
         let presented = gpu.draw(
             &mut self.target,
             buffer,
-            scale as f32 / SCALE_UNIT as f32,
+            size,
+            || self.snow.frame(size),
             || {
-                if let Some((_, viewport)) = &self.viewport {
-                    viewport.set_destination(width as i32, height as i32);
-                } else {
-                    surface.set_buffer_scale(self.integer_scale as i32);
+                if self.last_frame != Some((size, scale)) {
+                    if let Some((_, viewport)) = &self.viewport {
+                        viewport.set_destination(width as i32, height as i32);
+                    } else {
+                        surface.set_buffer_scale(self.integer_scale as i32);
+                    }
                 }
-                request_frame();
+                if animate {
+                    request_frame();
+                }
             },
         )?;
         if presented {
             self.last_frame = Some((size, scale));
-            self.frame_pending = true;
+            self.frame_pending = animate;
         } else if self.last_frame.is_some() {
             request_frame();
             surface.commit();
