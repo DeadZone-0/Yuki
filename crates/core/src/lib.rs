@@ -1,6 +1,9 @@
 //! Platform independent snow simulation.
 
 mod noise;
+mod surface;
+
+pub use surface::{COLUMN_WIDTH, Heightfield, Rect, Surface};
 
 use std::f32::consts::TAU;
 
@@ -49,6 +52,7 @@ pub struct World {
     time: f64,
     flakes: Vec<Flake>,
     motion: Vec<Motion>,
+    heightfields: Vec<Heightfield>,
 }
 
 impl World {
@@ -84,6 +88,7 @@ impl World {
             time: 0.0,
             flakes,
             motion,
+            heightfields: Vec::new(),
         }
     }
 
@@ -94,6 +99,35 @@ impl World {
     /// Positions from the previous tick, reset to the spawn point on respawn.
     pub fn previous_positions(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
         self.motion.iter().map(|motion| motion.previous_pos)
+    }
+
+    pub fn heightfields(&self) -> &[Heightfield] {
+        &self.heightfields
+    }
+
+    /// Synchronizes top edges by ID, preserving snow in window-local columns.
+    pub fn set_surfaces(&mut self, surfaces: &[Surface]) {
+        let valid = |surface: &&Surface| {
+            let rect = surface.rect;
+            rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.width > 0.0
+        };
+        self.heightfields.retain(|field| {
+            surfaces
+                .iter()
+                .filter(valid)
+                .any(|surface| surface.id == field.surface.id)
+        });
+        for &surface in surfaces.iter().filter(valid) {
+            if let Some(field) = self
+                .heightfields
+                .iter_mut()
+                .find(|field| field.surface.id == surface.id)
+            {
+                field.update(surface);
+            } else {
+                self.heightfields.push(Heightfield::new(surface));
+            }
+        }
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -147,7 +181,14 @@ impl World {
             flake.pos = [x + motion.velocity[0] * dt, y + motion.velocity[1] * dt];
 
             let radius = flake.size * 0.5;
-            if flake.pos[0] < -radius
+            let landed = land(
+                &mut self.heightfields,
+                [x, y + radius],
+                [flake.pos[0], flake.pos[1] + radius],
+                flake.size,
+            );
+            if landed
+                || flake.pos[0] < -radius
                 || flake.pos[0] > width + radius
                 || flake.pos[1] > height + radius
             {
@@ -159,6 +200,30 @@ impl World {
                 motion.velocity = [gust, terminal * 0.5];
             }
         }
+    }
+}
+
+fn land(fields: &mut [Heightfield], start: [f32; 2], end: [f32; 2], size: f32) -> bool {
+    if end[1] <= start[1] {
+        return false;
+    }
+
+    let mut best = None;
+    for (index, field) in fields.iter().enumerate() {
+        if let Some((t, column)) = field.landing(start, end) {
+            let priority = (field.surface.z_index, field.surface.id);
+            if best.is_none_or(|(best_t, best_priority, _, _)| {
+                t < best_t || (t == best_t && priority > best_priority)
+            }) {
+                best = Some((t, priority, index, column));
+            }
+        }
+    }
+    if let Some((_, _, index, column)) = best {
+        fields[index].deposit(column, size * size * 0.4);
+        true
+    } else {
+        false
     }
 }
 
@@ -229,6 +294,103 @@ mod tests {
                 assert!((-MARGIN..=48.0 + MARGIN).contains(&flake.pos[1]));
             }
         }
+    }
+
+    fn surface(id: u64, x: f32, y: f32, z_index: i32) -> Surface {
+        Surface {
+            id,
+            rect: Rect {
+                x,
+                y,
+                width: 9.0,
+                height: 30.0,
+            },
+            z_index,
+        }
+    }
+
+    #[test]
+    fn flakes_land_on_the_pile_and_pass_through_the_interior() {
+        let mut world = world((100, 100), 1);
+        world.set_surfaces(&[surface(1, 10.0, 30.0, 0)]);
+        world.flakes[0].pos = [13.0, 28.0];
+        world.flakes[0].size = 4.0;
+        world.step(DT);
+
+        let field = &mut world.heightfields[0];
+        assert_eq!(field.heights(), &[0.8, 1.6, 0.8, 0.0, 0.0]);
+        assert!(world.flakes[0].pos[1] < 0.0);
+        assert!(!land(
+            std::slice::from_mut(field),
+            [13.0, 31.0],
+            [13.0, 32.0],
+            4.0
+        ));
+        assert!(land(
+            std::slice::from_mut(field),
+            [11.5, 28.0],
+            [13.5, 29.0],
+            4.0
+        ));
+    }
+
+    #[test]
+    fn overlapping_top_edges_choose_the_first_contact_then_z_index() {
+        let mut world = world((100, 100), 0);
+        world.set_surfaces(&[
+            surface(1, 10.0, 25.0, 10),
+            surface(2, 10.0, 20.0, 0),
+            surface(3, 10.0, 20.0, 1),
+        ]);
+        assert!(land(
+            &mut world.heightfields,
+            [13.0, 19.0],
+            [13.0, 27.0],
+            4.0
+        ));
+        assert!(
+            world.heightfields()[0]
+                .heights()
+                .iter()
+                .all(|&height| height == 0.0)
+        );
+        assert!(
+            world.heightfields()[1]
+                .heights()
+                .iter()
+                .all(|&height| height == 0.0)
+        );
+        assert!(world.heightfields()[2].heights()[1] > 0.0);
+    }
+
+    #[test]
+    fn piles_follow_their_window_and_clear_when_it_closes() {
+        let mut world = world((100, 100), 0);
+        world.set_surfaces(&[surface(1, 10.0, 30.0, 0)]);
+        assert!(land(
+            &mut world.heightfields,
+            [18.5, 29.0],
+            [18.5, 30.0],
+            4.0
+        ));
+        let original = world.heightfields()[0].heights().to_vec();
+        assert_eq!(original[3..], [0.8, 4.8]);
+        world.set_surfaces(&[surface(1, 50.0, 40.0, 0)]);
+        assert_eq!(world.heightfields()[0].heights(), &original);
+        assert!(!land(
+            &mut world.heightfields,
+            [18.5, 29.0],
+            [18.5, 40.0],
+            4.0
+        ));
+        assert!(land(
+            &mut world.heightfields,
+            [58.5, 29.0],
+            [58.5, 40.0],
+            4.0
+        ));
+        world.set_surfaces(&[]);
+        assert!(world.heightfields().is_empty());
     }
 
     #[test]

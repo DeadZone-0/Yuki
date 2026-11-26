@@ -41,7 +41,7 @@ use smithay_client_toolkit::{
 };
 use wayland_backend::client::{Backend, WaylandError};
 use yuki_platform::{MonitorId, MonitorInfo, OverlayHost, Rect};
-use yuki_render::{FlakeInstance, FlakeRenderer, Gpu};
+use yuki_render::{FlakeRenderer, Frame, Gpu};
 
 const SCALE_UNIT: u32 = 120;
 
@@ -69,13 +69,14 @@ pub enum Error {
     Flush(#[from] WaylandError),
 }
 
-pub trait FlakeSource {
-    fn frame(&mut self, size: (u32, u32)) -> &[FlakeInstance];
+pub trait FrameSource {
+    fn frame(&mut self, size: (u32, u32)) -> Frame<'_>;
 }
 
 pub fn run(
     flake_count: u32,
-    new_snow: impl Fn(MonitorId) -> Box<dyn FlakeSource> + 'static,
+    animate: bool,
+    new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
 ) -> Result<(), Error> {
     let connection = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init(&connection)?;
@@ -108,6 +109,7 @@ pub fn run(
         }),
         gpu: None,
         flake_count,
+        animate,
         new_snow: Box::new(new_snow),
         overlays: Vec::new(),
         backend: connection.backend(),
@@ -134,7 +136,8 @@ struct WaylandHost {
     instance: wgpu::Instance,
     gpu: Option<Gpu>,
     flake_count: u32,
-    new_snow: Box<dyn Fn(MonitorId) -> Box<dyn FlakeSource>>,
+    animate: bool,
+    new_snow: Box<dyn Fn(MonitorId) -> Box<dyn FrameSource>>,
     overlays: Vec<Overlay>,
     backend: Backend,
     qh: QueueHandle<Self>,
@@ -144,7 +147,7 @@ struct WaylandHost {
 
 struct Overlay {
     target: FlakeRenderer,
-    snow: Box<dyn FlakeSource>,
+    snow: Box<dyn FrameSource>,
     layer: LayerSurface,
     output: WlOutput,
     viewport: Option<(WpFractionalScaleV1, WpViewport)>,
@@ -271,7 +274,7 @@ impl WaylandHost {
         }
         if let Some(gpu) = &self.gpu {
             for overlay in &mut self.overlays {
-                if let Err(error) = overlay.draw(gpu, &self.qh, self.flake_count != 0) {
+                if let Err(error) = overlay.draw(gpu, &self.qh, self.animate) {
                     self.fail(error.into());
                     break;
                 }

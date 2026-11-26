@@ -12,7 +12,7 @@ struct Args {
     #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u32).range(0..=100_000))]
     flakes: u32,
 
-    /// Log the frame rate for each output.
+    /// Draw moving test windows with snow piles and log the frame rate.
     #[arg(long)]
     debug: bool,
 }
@@ -21,9 +21,11 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     tracing_subscriber::fmt::init();
-    yuki_platform_hyprland::run(args.flakes, move |monitor| {
-        Box::new(snow::Snow::new(monitor, args.flakes, args.debug))
-    })?;
+    yuki_platform_hyprland::run(
+        args.flakes,
+        args.flakes != 0 || args.debug,
+        move |monitor| Box::new(snow::Snow::new(monitor, args.flakes, args.debug)),
+    )?;
     Ok(())
 }
 
