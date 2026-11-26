@@ -2,3 +2,8 @@
 name = "yuki-render"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+thiserror = "2"
+tracing = "0.1"
+wgpu.workspace = true

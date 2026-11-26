@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
-hyprland = ["dep:yuki-platform-hyprland"]
+default = ["hyprland"]
+hyprland = ["dep:anyhow", "dep:tracing-subscriber", "dep:yuki-platform-hyprland"]
 kde = ["dep:yuki-platform-kde"]
 macos = ["dep:yuki-platform-macos"]
 
@@ -15,6 +15,8 @@ yuki-render = { path = "../render" }
 yuki-platform = { path = "../platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+anyhow = { version = "1", optional = true }
+tracing-subscriber = { version = "0.3", optional = true }
 yuki-platform-hyprland = { path = "../platform-hyprland", optional = true }
 yuki-platform-kde = { path = "../platform-kde", optional = true }
 

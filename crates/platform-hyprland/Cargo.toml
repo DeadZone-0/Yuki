@@ -2,3 +2,15 @@
 name = "yuki-platform-hyprland"
 version.workspace = true
 edition.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ctrlc = { version = "3", features = ["termination"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+thiserror = "2"
+tracing = "0.1"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen", "rwh_06"] }
+wgpu = { workspace = true, features = ["vulkan", "gles"] }
+yuki-platform = { path = "../platform" }
+yuki-render = { path = "../render" }
