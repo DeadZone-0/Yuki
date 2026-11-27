@@ -14,8 +14,8 @@ pub enum Error {
     BufferSize(u32, u32, u32),
     #[error("flake count {0} exceeds the instance buffer capacity")]
     FlakeCount(usize),
-    #[error("rectangle count {0} exceeds the instance buffer capacity")]
-    RectCount(usize),
+    #[error("snow piles exceed the GPU buffer capacity")]
+    PileCapacity,
     #[error("could not acquire an overlay frame: {0:?}")]
     Frame(CurrentSurfaceTexture),
 }
@@ -34,81 +34,25 @@ pub struct FlakeInstance {
     pub size: f32,
     pub opacity: f32,
     pub depth: f32,
+    pub aspect: f32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct RectInstance {
-    pos: [f32; 2],
-    size: [f32; 2],
-    opacity: f32,
-    snow_heights: [f32; 2],
-    snow_x: f32,
-}
-
-impl RectInstance {
-    pub fn outline(pos: [f32; 2], size: [f32; 2], opacity: f32) -> Self {
-        Self {
-            pos,
-            size,
-            opacity,
-            snow_heights: [0.0; 2],
-            snow_x: -1.0,
-        }
-    }
-}
-
-pub fn snow_strip(
-    rects: &mut Vec<RectInstance>,
-    origin: [f32; 2],
-    width: f32,
-    column_width: f32,
-    heights: &[f32],
-) {
-    if heights.is_empty() {
-        return;
-    }
-    let height_at = |boundary: usize, x: f32| {
-        if x <= 0.0 || x >= width {
-            return 0.0;
-        }
-        let sum: f32 = [
-            1.0, 2.0, 4.0, 7.0, 10.0, 12.0, 12.0, 10.0, 7.0, 4.0, 2.0, 1.0,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(tap, weight)| {
-            let index = (boundary + tap).saturating_sub(6).min(heights.len() - 1);
-            heights[index] * weight
-        })
-        .sum();
-        let taper_width = (width * 0.22).min(36.0);
-        let edge = (x.min(width - x) / taper_width).min(1.0);
-        sum / 72.0 * edge * edge * (3.0 - 2.0 * edge)
-    };
-
-    let mut left = 0.0;
-    let mut left_height = 0.0_f32;
-    for column in 0..heights.len() {
-        let right = ((column + 1) as f32 * column_width).min(width);
-        let right_height = height_at(column + 1, right);
-        if right > left && left_height.max(right_height) > 0.0 {
-            rects.push(RectInstance {
-                pos: [origin[0] + left, origin[1]],
-                size: [right - left, 0.0],
-                opacity: 1.0,
-                snow_heights: [left_height, right_height],
-                snow_x: left,
-            });
-        }
-        left = right;
-        left_height = right_height;
-    }
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PileInstance {
+    pub origin: [f32; 2],
+    pub size: [f32; 2],
+    pub column_width: f32,
+    /// Offset and length of this pile's profile in Frame::pile_heights.
+    pub samples: [u32; 2],
+    pub seed: u32,
+    pub sparkle_time: f32,
 }
 
 pub struct Frame<'a> {
     pub flakes: &'a [FlakeInstance],
-    pub rects: &'a [RectInstance],
+    pub piles: &'a [PileInstance],
+    pub pile_heights: &'a [f32],
 }
 
 pub struct FlakeRenderer {
@@ -116,8 +60,10 @@ pub struct FlakeRenderer {
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     instances: wgpu::Buffer,
-    rect_pipeline: wgpu::RenderPipeline,
-    rect_instances: Option<wgpu::Buffer>,
+    pile_pipeline: wgpu::RenderPipeline,
+    pile_instances: Option<wgpu::Buffer>,
+    profile_layout: wgpu::BindGroupLayout,
+    profile: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     viewport: wgpu::Buffer,
     viewport_bind_group: wgpu::BindGroup,
     logical_size: (u32, u32),
@@ -141,7 +87,12 @@ impl Gpu {
                 ..Default::default()
             })
             .await?;
-        let shader = device.create_shader_module(wgpu::include_wgsl!("flakes.wgsl"));
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("overlay"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("flakes.wgsl"), "\n", include_str!("pile.wgsl")).into(),
+            ),
+        });
         Ok(Self {
             adapter,
             device,
@@ -207,86 +158,112 @@ impl Gpu {
                 bind_group_layouts: &[Some(&viewport_layout)],
                 immediate_size: 0,
             });
+        let profile_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("pile profiles"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
+        let pile_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&viewport_layout), Some(&profile_layout)],
+                immediate_size: 0,
+            });
 
         let post_multiplied = alpha_mode == CompositeAlphaMode::PostMultiplied;
-        let create_pipeline =
-            |label, vertex, fragment, stride, attributes: &[wgpu::VertexAttribute]| {
-                self.device
-                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &self.shader,
-                            entry_point: Some(vertex),
-                            compilation_options: Default::default(),
-                            buffers: &[Some(wgpu::VertexBufferLayout {
-                                array_stride: stride,
-                                step_mode: wgpu::VertexStepMode::Instance,
-                                attributes,
-                            })],
-                        },
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleStrip,
+        let create_pipeline = |layout: &wgpu::PipelineLayout,
+                               label,
+                               vertex,
+                               fragment,
+                               stride,
+                               attributes: &[wgpu::VertexAttribute]| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some(vertex),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: stride,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some(fragment),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[
+                                ("post_multiplied", u8::from(post_multiplied).into()),
+                                ("srgb", u8::from(format.is_srgb()).into()),
+                            ],
                             ..Default::default()
                         },
-                        depth_stencil: None,
-                        multisample: Default::default(),
-                        fragment: Some(wgpu::FragmentState {
-                            module: &self.shader,
-                            entry_point: Some(fragment),
-                            compilation_options: wgpu::PipelineCompilationOptions {
-                                constants: &[
-                                    ("post_multiplied", u8::from(post_multiplied).into()),
-                                    ("srgb", u8::from(format.is_srgb()).into()),
-                                ],
-                                ..Default::default()
-                            },
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format,
-                                blend: Some(if post_multiplied {
-                                    // All geometry is white, so only its alpha needs compositing.
-                                    wgpu::BlendState {
-                                        color: wgpu::BlendComponent::REPLACE,
-                                        alpha: wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.alpha,
-                                    }
-                                } else {
-                                    wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
-                                }),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        multiview_mask: None,
-                        cache: None,
-                    })
-            };
-        let flake_attributes =
-            wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32];
-        let rect_attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Float32x2, 4 => Float32];
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(if post_multiplied {
+                                // Straight-alpha surface fallback keeps the foreground RGB.
+                                wgpu::BlendState {
+                                    color: wgpu::BlendComponent::REPLACE,
+                                    alpha: wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.alpha,
+                                }
+                            } else {
+                                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        };
+        let flake_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32, 4 => Float32
+        ];
+        let pile_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Uint32x2, 4 => Uint32, 5 => Float32
+        ];
         let pipeline = create_pipeline(
+            &layout,
             "snowflakes",
             "vertex",
             "fragment",
             size_of::<FlakeInstance>() as u64,
             &flake_attributes,
         );
-        let rect_pipeline = create_pipeline(
-            "window edges and snow piles",
-            "rect_vertex",
-            "rect_fragment",
-            size_of::<RectInstance>() as u64,
-            &rect_attributes,
+        let pile_pipeline = create_pipeline(
+            &pile_layout,
+            "snow piles",
+            "pile_vertex",
+            "pile_fragment",
+            size_of::<PileInstance>() as u64,
+            &pile_attributes,
         );
         tracing::debug!(?alpha_mode, ?format, "configured overlay color");
         let instance_bytes = u64::from(flake_count.max(1)) * size_of::<FlakeInstance>() as u64;
         if instance_bytes > self.device.limits().max_buffer_size {
             return Err(Error::FlakeCount(flake_count as usize));
         }
-        let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("flake instances"),
-            size: instance_bytes,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let instances = self.instance_buffer("flake instances", instance_bytes);
         let viewport = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("logical viewport"),
             size: size_of::<[f32; 2]>() as u64,
@@ -306,11 +283,22 @@ impl Gpu {
             config,
             pipeline,
             instances,
-            rect_pipeline,
-            rect_instances: None,
+            pile_pipeline,
+            pile_instances: None,
+            profile_layout,
+            profile: None,
             viewport,
             viewport_bind_group,
             logical_size: (0, 0),
+        })
+    }
+
+    fn instance_buffer(&self, label: &str, size: u64) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         })
     }
 
@@ -346,36 +334,27 @@ impl Gpu {
             other => return Err(Error::Frame(other)),
         };
 
-        let Frame { flakes, rects } = scene();
+        let Frame {
+            flakes,
+            piles,
+            pile_heights,
+        } = scene();
         let instance_bytes = bytemuck::cast_slice(flakes);
-        if instance_bytes.len() as u64 > target.instances.size() {
-            return Err(Error::FlakeCount(flakes.len()));
+        let size = instance_bytes.len() as u64;
+        if size > target.instances.size() {
+            let limit = self.device.limits().max_buffer_size;
+            if size > limit {
+                return Err(Error::FlakeCount(flakes.len()));
+            }
+            target.instances =
+                self.instance_buffer("flake instances", size.next_power_of_two().min(limit));
         }
         if !instance_bytes.is_empty() {
             self.queue
                 .write_buffer(&target.instances, 0, instance_bytes);
         }
-        let rect_bytes = bytemuck::cast_slice(rects);
-        if !rect_bytes.is_empty() {
-            let size = rect_bytes.len() as u64;
-            let limit = self.device.limits().max_buffer_size;
-            if size > limit {
-                return Err(Error::RectCount(rects.len()));
-            }
-            if target
-                .rect_instances
-                .as_ref()
-                .is_none_or(|buffer| buffer.size() < size)
-            {
-                target.rect_instances = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("rectangle instances"),
-                    size: size.next_power_of_two().min(limit),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            }
-            self.queue
-                .write_buffer(target.rect_instances.as_ref().unwrap(), 0, rect_bytes);
+        if !piles.is_empty() {
+            self.upload_piles(target, piles, pile_heights)?;
         }
         if logical_size != target.logical_size {
             let (width, height) = logical_size;
@@ -403,10 +382,11 @@ impl Gpu {
             pass.set_bind_group(0, &target.viewport_bind_group, &[]);
             pass.set_vertex_buffer(0, target.instances.slice(..));
             pass.draw(0..4, 0..flakes.len() as u32);
-            if !rects.is_empty() {
-                pass.set_pipeline(&target.rect_pipeline);
-                pass.set_vertex_buffer(0, target.rect_instances.as_ref().unwrap().slice(..));
-                pass.draw(0..4, 0..rects.len() as u32);
+            if !piles.is_empty() {
+                pass.set_pipeline(&target.pile_pipeline);
+                pass.set_bind_group(1, &target.profile.as_ref().unwrap().1, &[]);
+                pass.set_vertex_buffer(0, target.pile_instances.as_ref().unwrap().slice(..));
+                pass.draw(0..4, 0..piles.len() as u32);
             }
         }
         self.queue.submit([encoder.finish()]);
@@ -414,25 +394,63 @@ impl Gpu {
         self.queue.present(frame);
         Ok(true)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snow_strip_has_continuous_tapered_ends() {
-        let mut rects = Vec::new();
-        let mut heights = [10.0; 50];
-        heights[25] = 30.0;
-        snow_strip(&mut rects, [25.0, 50.0], 100.0, 2.0, &heights);
-
-        assert_eq!(rects.first().unwrap().snow_heights[0], 0.0);
-        assert_eq!(rects.last().unwrap().snow_heights[1], 0.0);
-        assert!(rects[0].snow_heights[1] < rects[15].snow_heights[1]);
-        assert!(rects[25].snow_heights[0] < heights[25]);
-        for pair in rects.windows(2) {
-            assert_eq!(pair[0].snow_heights[1], pair[1].snow_heights[0]);
+    fn upload_piles(
+        &self,
+        target: &mut FlakeRenderer,
+        piles: &[PileInstance],
+        heights: &[f32],
+    ) -> Result<(), Error> {
+        let instance_bytes = bytemuck::cast_slice(piles);
+        let profile_bytes = bytemuck::cast_slice(heights);
+        let instance_size = instance_bytes.len() as u64;
+        let profile_size = profile_bytes.len() as u64;
+        let limits = self.device.limits();
+        let profile_limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        if profile_size > profile_limit || instance_size > limits.max_buffer_size {
+            return Err(Error::PileCapacity);
         }
+        if target
+            .pile_instances
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < instance_size)
+        {
+            target.pile_instances = Some(
+                self.instance_buffer(
+                    "pile instances",
+                    instance_size
+                        .next_power_of_two()
+                        .min(limits.max_buffer_size),
+                ),
+            );
+        }
+        self.queue
+            .write_buffer(target.pile_instances.as_ref().unwrap(), 0, instance_bytes);
+        if target
+            .profile
+            .as_ref()
+            .is_none_or(|(buffer, _)| buffer.size() < profile_size)
+        {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pile heights"),
+                size: profile_size.next_power_of_two().clamp(4, profile_limit),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let binding = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &target.profile_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            target.profile = Some((buffer, binding));
+        }
+        self.queue
+            .write_buffer(&target.profile.as_ref().unwrap().0, 0, profile_bytes);
+        Ok(())
     }
 }

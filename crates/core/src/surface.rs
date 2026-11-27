@@ -1,4 +1,22 @@
+use crate::clump::{CLUMP_GRAVITY, Clump};
+
+const SLIDE_COHESION: f32 = 1.25;
+const FREE_FACE_COHESION: f32 = 5.5;
+const EDGE_BREAK_HEIGHT: f32 = 1.75;
+
 pub const COLUMN_WIDTH: f32 = 2.0;
+
+// Integer area units keep mass transfers exact.
+pub(crate) type Mass = u64;
+const UNITS_PER_PIXEL_SQUARED: f64 = 10_000.0;
+
+pub(crate) fn mass(area: f64) -> Mass {
+    (area * UNITS_PER_PIXEL_SQUARED) as Mass
+}
+
+pub(crate) fn area(mass: Mass) -> f64 {
+    mass as f64 / UNITS_PER_PIXEL_SQUARED
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rect {
@@ -19,29 +37,145 @@ pub struct Surface {
 pub struct Heightfield {
     pub(crate) surface: Surface,
     heights: Vec<f32>,
+    mass: Vec<Mass>,
+    max_depth: f32,
     max_height: f32,
+    previous_x: f32,
+    last_move: Option<f64>,
+    slide_direction: Vec<i8>,
+    edge_sliding: [bool; 2],
+    impact_overflow: [Mass; 2],
+    ground: bool,
 }
 
 impl Heightfield {
-    pub(crate) fn new(surface: Surface) -> Self {
+    pub(crate) fn new(surface: Surface, max_depth: f32) -> Self {
         let mut field = Self {
             surface,
             heights: Vec::new(),
+            mass: Vec::new(),
+            max_depth,
             max_height: 0.0,
+            previous_x: surface.rect.x,
+            last_move: None,
+            slide_direction: Vec::new(),
+            edge_sliding: [false; 2],
+            impact_overflow: [0; 2],
+            ground: false,
         };
         field.update(surface);
         field
     }
 
-    pub(crate) fn update(&mut self, surface: Surface) {
-        let count = (surface.rect.width / COLUMN_WIDTH).ceil().max(1.0) as usize;
-        if count < self.heights.len() {
-            self.heights.truncate(count);
-            self.max_height = self.heights.iter().copied().fold(0.0, f32::max);
-        } else {
-            self.heights.resize(count, 0.0);
+    pub(crate) fn ground(size: (u32, u32), max_depth: f32) -> Self {
+        let mut field = Self::new(Self::ground_surface(size), max_depth);
+        field.ground = true;
+        field
+    }
+
+    pub(crate) fn resize_ground(&mut self, size: (u32, u32)) {
+        self.update(Self::ground_surface(size));
+    }
+
+    fn ground_surface((width, height): (u32, u32)) -> Surface {
+        Surface {
+            id: u64::MAX,
+            rect: Rect {
+                x: 0.0,
+                y: height as f32,
+                width: width as f32,
+                height: 0.0,
+            },
+            z_index: i32::MIN,
         }
+    }
+
+    pub(crate) fn update(&mut self, surface: Surface) {
+        let width_changed = self.surface.rect.width != surface.rect.width;
         self.surface = surface;
+        if !width_changed && !self.mass.is_empty() {
+            return;
+        }
+
+        let count = (surface.rect.width / COLUMN_WIDTH).ceil().max(1.0) as usize;
+        self.slide_direction.resize(count - 1, 0);
+        self.edge_sliding = [false; 2];
+        self.mass.resize(count, 0);
+        self.heights.resize(count, 0.0);
+        self.max_height = 0.0;
+        for column in 0..count {
+            self.write_mass(column, self.mass[column].min(self.capacity(column)));
+        }
+    }
+
+    pub(crate) fn move_to(&mut self, surface: Surface, now: f64, grains: &mut Vec<Clump>) {
+        let old = self.surface.rect;
+        let dx = surface.rect.x - old.x;
+        let dy = surface.rect.y - old.y;
+        if dx != 0.0 || dy != 0.0 {
+            let elapsed = self.last_move.replace(now).map_or(0.25, |last| now - last);
+            // Upward motion presses snow into the ledge. Downward motion can pull it away.
+            let speed = dx.hypot(dy.max(0.0)) / elapsed.clamp(0.08, 0.25) as f32;
+            let fraction = ((speed - 170.0) / 480.0).clamp(0.0, 1.0);
+            if fraction > 0.0 {
+                self.release(fraction, grains);
+            }
+        }
+        self.update(surface);
+    }
+
+    pub(crate) fn release(&mut self, fraction: f32, grains: &mut Vec<Clump>) {
+        let Rect { x, y, width, .. } = self.surface.rect;
+        let group = self.mass.len().div_ceil(180).max(3);
+        let seed = self.surface.id as u32 ^ x.to_bits().rotate_left(13) ^ y.to_bits();
+        for first in (0..self.mass.len()).step_by(group) {
+            let last = (first + group).min(self.mass.len());
+            let mut released = 0;
+            let mut center = [0.0; 2];
+            for column in first..last {
+                let stored = self.mass[column];
+                let amount = if fraction == 1.0 {
+                    stored
+                } else {
+                    let loose = 0.4 + 0.6 * (self.heights[column] / 8.0).min(1.0);
+                    (stored as f64 * f64::from(fraction * loose)) as Mass
+                };
+                if amount == 0 {
+                    continue;
+                }
+                let height = self.heights[column];
+                let mid = column as f32 * COLUMN_WIDTH + self.column_width(column) * 0.5;
+                self.write_mass(column, stored - amount);
+                center[0] += mid * amount as f32;
+                center[1] += (height + self.heights[column]) * 0.5 * amount as f32;
+                released += amount;
+            }
+            if released > 0 {
+                let weight = released as f32;
+                let jitter = crate::noise::drift(first as f32 * 0.73, seed);
+                let local_x = (center[0] / weight + jitter * 1.2).clamp(0.0, width);
+                let height = center[1] / weight;
+                let size =
+                    (area(released).sqrt() as f32 * 0.85).clamp(1.4, 4.2) * (0.82 + 0.18 * jitter);
+                grains.push(Clump::detach(
+                    [x + local_x, y - height * (1.0 + 0.32 * jitter)],
+                    size,
+                    0.0,
+                    released,
+                ));
+            }
+        }
+        if fraction == 1.0 {
+            for (edge, amount) in self.impact_overflow.iter_mut().enumerate() {
+                let released = std::mem::take(amount);
+                if released > 0 {
+                    let corner = [x + edge as f32 * width, y];
+                    let direction = if edge == 0 { -1.0 } else { 1.0 };
+                    grains.extend(Clump::shed_layer(corner, y, direction, 0.0, released));
+                }
+            }
+        }
+        self.max_height = self.heights.iter().copied().fold(0.0, f32::max);
     }
 
     pub fn surface(&self) -> Surface {
@@ -51,6 +185,33 @@ impl Heightfield {
     /// Column heights in logical pixels, left to right from the window origin.
     pub fn heights(&self) -> &[f32] {
         &self.heights
+    }
+
+    /// Heights at column boundaries, shared by rendering and collision checks.
+    pub fn profile(&self) -> impl ExactSizeIterator<Item = f32> + '_ {
+        (0..self.heights.len() + 1).map(|boundary| self.profile_height(boundary))
+    }
+
+    fn profile_height(&self, boundary: usize) -> f32 {
+        let count = self.heights.len() as isize;
+        let sum: f32 = [1.0, 3.0, 6.0, 10.0, 10.0, 6.0, 3.0, 1.0]
+            .into_iter()
+            .enumerate()
+            .map(|(tap, weight)| {
+                let index = boundary as isize + tap as isize - 4;
+                let sample = if self.ground {
+                    index.clamp(0, count - 1)
+                } else if (0..count).contains(&index) {
+                    index
+                } else {
+                    let period = count * 2;
+                    let index = index.rem_euclid(period);
+                    index.min(period - 1 - index)
+                };
+                self.heights[sample as usize] * weight
+            })
+            .sum();
+        sum / 40.0
     }
 
     pub(crate) fn landing(&self, start: [f32; 2], end: [f32; 2]) -> Option<(f32, usize)> {
@@ -66,16 +227,23 @@ impl Heightfield {
         let dx = end[0] - start[0];
         let dy = end[1] - start[1];
         let mut hit = None;
+        let mut left_height = self.profile_height(first);
         for column in first..=last {
-            let top = y - self.heights[column];
-            if top < start[1] || top > end[1] {
+            let right_height = self.profile_height(column + 1);
+            let left = column as f32 * COLUMN_WIDTH;
+            let right = (left + COLUMN_WIDTH).min(width);
+            let slope = (right_height - left_height) / (right - left);
+            let start_distance = start[1] - y + left_height + slope * (start[0] - x - left);
+            let approach = dy + slope * dx;
+            left_height = right_height;
+            if approach <= 0.0 || start_distance > 0.0 {
                 continue;
             }
-            let t = (top - start[1]) / dy;
+            let t = -start_distance / approach;
             let local_x = start[0] - x + dx * t;
-            let left = column as f32 * COLUMN_WIDTH;
-            if local_x >= left
-                && local_x < (left + COLUMN_WIDTH).min(width)
+            if t <= 1.0
+                && local_x >= left
+                && local_x < right
                 && hit.is_none_or(|(best, _)| t < best)
             {
                 hit = Some((t, column));
@@ -84,16 +252,368 @@ impl Heightfield {
         hit
     }
 
-    pub(crate) fn deposit(&mut self, column: usize, mass: f32) {
-        let last = self.heights.len() - 1;
-        let first_neighbor = column.saturating_sub(1);
-        let last_neighbor = (column + 1).min(last);
-        let center_weight = 1.0 - 0.25 * (last_neighbor - first_neighbor) as f32;
-        for index in first_neighbor..=last_neighbor {
-            let weight = if index == column { center_weight } else { 0.25 };
-            let width = (self.surface.rect.width - index as f32 * COLUMN_WIDTH).min(COLUMN_WIDTH);
-            self.heights[index] += mass * weight / width;
-            self.max_height = self.max_height.max(self.heights[index]);
+    pub(crate) fn deposit(&mut self, column: usize, mass: Mass) {
+        let column = column as isize;
+        let neighbor = mass / 4;
+        self.deposit_at(column - 1, neighbor);
+        self.deposit_at(column, mass - 2 * neighbor);
+        self.deposit_at(column + 1, neighbor);
+    }
+
+    pub(crate) fn spread_impact(&mut self, column: usize, mass: Mass, radius: usize) {
+        let column = column as isize;
+        let mut first = column - radius as isize;
+        let mut last = column + radius as isize;
+        if self.ground {
+            first = first.max(0);
+            last = last.min(self.mass.len() as isize - 1);
         }
+
+        let weight = |i: isize| (radius + 1 - column.abs_diff(i)) as u64;
+        let total_weight: u64 = (first..=last).map(weight).sum();
+        let mut distributed = 0;
+        for i in first..=last {
+            let added =
+                (u128::from(mass) * u128::from(weight(i)) / u128::from(total_weight)) as Mass;
+            self.deposit_at(i, added);
+            distributed += added;
+        }
+        self.deposit_at(column, mass - distributed);
+    }
+
+    fn deposit_at(&mut self, column: isize, mass: Mass) {
+        let last = self.mass.len() as isize - 1;
+        if !self.ground {
+            // Queue snow that misses the ledge for the next spill.
+            if column < 0 {
+                self.impact_overflow[0] += mass;
+                return;
+            }
+            if column > last {
+                self.impact_overflow[1] += mass;
+                return;
+            }
+        }
+        let column = column.clamp(0, last) as usize;
+        let stored = self.mass[column]
+            .saturating_add(mass)
+            .min(self.capacity(column));
+        self.write_mass(column, stored);
+    }
+
+    pub(crate) fn relax(&mut self, slope: f32) {
+        let pairs = self.mass.len() - 1;
+        for pass in 0..4 {
+            for index in 0..pairs {
+                let left = if pass % 2 == 0 {
+                    index
+                } else {
+                    pairs - 1 - index
+                };
+                let right = left + 1;
+                let left_width = self.column_width(left);
+                let right_width = self.column_width(right);
+                let difference = self.heights[left] - self.heights[right];
+                let excess = difference.abs() - slope * (left_width + right_width) * 0.5;
+                if excess <= 0.0 {
+                    self.slide_direction[left] = 0;
+                    continue;
+                }
+                let direction = if difference > 0.0 { 1 } else { -1 };
+                let depth = self.heights[left] + self.heights[right];
+                let break_threshold = SLIDE_COHESION / (1.0 + depth * 0.15);
+                // It takes a steeper slope to start a slide than to keep one going.
+                if self.slide_direction[left] != direction && excess <= break_threshold {
+                    self.slide_direction[left] = 0;
+                    continue;
+                }
+                let (high, low) = if direction > 0 {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let moved = mass(
+                    0.6 * f64::from(excess) / f64::from(left_width.recip() + right_width.recip()),
+                )
+                .min(self.mass[high])
+                .min(self.capacity(low) - self.mass[low]);
+                self.slide_direction[left] = if moved > 0 { direction } else { 0 };
+                if moved > 0 {
+                    self.write_mass(high, self.mass[high] - moved);
+                    self.write_mass(low, self.mass[low] + moved);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn horizontal_speed(&mut self, dt: f32) -> f32 {
+        let previous = std::mem::replace(&mut self.previous_x, self.surface.rect.x);
+        ((self.surface.rect.x - previous) / dt).clamp(-80.0, 80.0)
+    }
+
+    pub(crate) fn shed_edges(
+        &mut self,
+        slope: f32,
+        dt: f32,
+        window_speed: f32,
+        grains: &mut Vec<Clump>,
+    ) {
+        let last = self.mass.len() - 1;
+        let Rect { x, y, width, .. } = self.surface.rect;
+        let mut changed = false;
+        for (edge, (column, boundary, edge_x, direction)) in
+            [(0, 0, x, -1.0), (last, last + 1, x + width, 1.0)]
+                .into_iter()
+                .enumerate()
+        {
+            let impact = std::mem::take(&mut self.impact_overflow[edge]);
+            if impact > 0 {
+                let top = y - self.profile_height(boundary);
+                grains.extend(Clump::shed_layer(
+                    [edge_x, top],
+                    top,
+                    direction,
+                    window_speed,
+                    impact,
+                ));
+            }
+
+            let width = self.column_width(column);
+            let stable = FREE_FACE_COHESION + slope * width * 0.5;
+            let excess_height = self.heights[column] - stable;
+            let excess =
+                self.mass[column].saturating_sub(mass(f64::from(stable) * f64::from(width)));
+            let grain = mass(0.25);
+            if excess < grain {
+                self.edge_sliding[edge] = false;
+                continue;
+            }
+            if !self.edge_sliding[edge] && excess_height <= EDGE_BREAK_HEIGHT {
+                continue;
+            }
+            self.edge_sliding[edge] = true;
+
+            // A thicker unsupported layer falls faster.
+            let speed = (CLUMP_GRAVITY * excess_height).sqrt();
+            let fraction = (speed * dt / width).min(1.0);
+            let released = ((excess as f64 * f64::from(fraction)) as Mass)
+                .max(grain)
+                .min(excess);
+            let top = y - self.profile_height(boundary);
+            self.write_mass(column, self.mass[column] - released);
+            let settled_top = y - self.profile_height(boundary);
+            grains.extend(Clump::shed_layer(
+                [edge_x, top],
+                settled_top,
+                direction,
+                window_speed,
+                released,
+            ));
+            changed = true;
+        }
+        if changed {
+            self.max_height = self.heights.iter().copied().fold(0.0, f32::max);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_mass(&self) -> Mass {
+        self.mass.iter().sum::<Mass>() + self.impact_overflow.iter().sum::<Mass>()
+    }
+
+    fn column_width(&self, column: usize) -> f32 {
+        (self.surface.rect.width - column as f32 * COLUMN_WIDTH).min(COLUMN_WIDTH)
+    }
+
+    fn capacity(&self, column: usize) -> Mass {
+        mass(f64::from(self.max_depth) * f64::from(self.column_width(column)))
+    }
+
+    fn write_mass(&mut self, column: usize, mass: Mass) {
+        self.mass[column] = mass;
+        let height = (area(mass) / f64::from(self.column_width(column))) as f32;
+        self.heights[column] = height;
+        self.max_height = self.max_height.max(height);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(width: f32, max_depth: f32) -> Heightfield {
+        Heightfield::new(
+            Surface {
+                id: 1,
+                rect: Rect {
+                    x: 0.0,
+                    y: 40.0,
+                    width,
+                    height: 20.0,
+                },
+                z_index: 0,
+            },
+            max_depth,
+        )
+    }
+
+    #[test]
+    fn flakes_contact_the_drawn_profile_at_the_actual_x_position() {
+        let mut field = field(200.0, 40.0);
+        for column in 0..field.heights.len() {
+            field.write_mass(column, mass(80.0));
+        }
+        field.write_mass(0, mass(2.0));
+        field.write_mass(99, mass(2.0));
+        let profile: Vec<_> = field.profile().collect();
+        assert_eq!(profile[40], 40.0);
+        assert_eq!(profile[41], 40.0);
+        assert!(profile[0] < profile[5]);
+        assert!(profile[100] < profile[95]);
+
+        let x = 81.0;
+        let top = field.surface.rect.y - (profile[40] + profile[41]) * 0.5;
+        assert!(field.landing([x, top - 1.0], [x, top - 0.1]).is_none());
+        let (t, column) = field.landing([x, top - 1.0], [x, top + 1.0]).unwrap();
+        assert_eq!(column, 40);
+        assert!((t - 0.5).abs() < 0.00001);
+    }
+
+    const DT: f32 = 1.0 / crate::STEPS_PER_SECOND as f32;
+
+    #[test]
+    fn cohesion_holds_a_shallow_rim_until_an_avalanche_starts() {
+        let mut field = field(200.0, 40.0);
+        field.write_mass(0, mass(15.0));
+        let mut grains = Vec::new();
+        for _ in 0..120 {
+            field.shed_edges(0.75, DT, 0.0, &mut grains);
+        }
+        assert!(grains.is_empty());
+        assert_eq!(field.heights()[0], 7.5);
+
+        field.write_mass(0, mass(27.0));
+        let top = field.surface.rect.y - field.profile_height(0);
+        field.shed_edges(0.75, DT, 0.0, &mut grains);
+        let remaining_top = field.surface.rect.y - field.profile_height(0);
+        assert!(!grains.is_empty());
+        for grain in &grains {
+            assert!(grain.pos[0] < field.surface.rect.x);
+            assert!((top..=remaining_top).contains(&(grain.pos[1] + grain.size * 0.35)));
+        }
+        for _ in 0..120 {
+            field.shed_edges(0.75, DT, 0.0, &mut grains);
+        }
+        assert!((6.2..6.4).contains(&field.heights()[0]));
+        assert_eq!(
+            field.total_mass() + grains.iter().map(|grain| grain.mass).sum::<Mass>(),
+            mass(27.0)
+        );
+    }
+
+    #[test]
+    fn a_mature_ledge_forms_one_pile_with_sloped_edges() {
+        let mut field = field(200.0, 40.0);
+        for column in 0..field.heights.len() {
+            field.write_mass(column, mass(50.0));
+        }
+        let mut grains = Vec::new();
+        for _ in 0..180 {
+            field.relax(0.75);
+            field.shed_edges(0.75, DT, 0.0, &mut grains);
+        }
+        let profile: Vec<_> = field.profile().collect();
+        assert!(profile[0] > 5.0);
+        assert!(profile[0] < profile[4] && profile[4] < profile[10]);
+        assert!(profile[100] < profile[96] && profile[96] < profile[90]);
+        assert!(profile[50] > 23.0);
+        assert_eq!(
+            field.total_mass() + grains.iter().map(|grain| grain.mass).sum::<Mass>(),
+            mass(5000.0)
+        );
+    }
+
+    #[test]
+    fn impacts_at_an_open_edge_do_not_concentrate_snow_in_the_corner() {
+        let mut field = field(40.0, 40.0);
+        let received = mass(8.0);
+        field.deposit(0, received);
+        assert_eq!(field.heights()[0], 2.0);
+        assert_eq!(field.heights()[1], 1.0);
+
+        let mut grains = Vec::new();
+        field.shed_edges(0.75, DT, 0.0, &mut grains);
+        let released = grains.iter().map(|grain| grain.mass).sum::<Mass>();
+        assert_eq!(released, mass(2.0));
+        assert!(grains.iter().all(|grain| grain.pos[0] < 0.0));
+        assert_eq!(field.total_mass() + released, received);
+    }
+
+    #[test]
+    fn a_wide_impact_keeps_its_footprint_at_the_right_edge() {
+        let mut field = field(40.0, 40.0);
+        let received = mass(24.0);
+        field.spread_impact(19, received, 2);
+
+        let mut grains = Vec::new();
+        field.shed_edges(0.75, DT, 0.0, &mut grains);
+        let released = grains.iter().map(|grain| grain.mass).sum::<Mass>();
+        assert_eq!(released, mass(8.0) - 1);
+        assert!(grains.iter().all(|grain| grain.pos[0] > 40.0));
+        assert_eq!(field.total_mass() + released, received);
+    }
+
+    #[test]
+    fn relaxation_conserves_mass_with_a_partial_column() {
+        let mut field = field(11.5, 40.0);
+        field.deposit(4, mass(21.1234));
+        field.deposit(1, mass(17.4321));
+        let before = field.mass.iter().sum::<Mass>();
+        for _ in 0..30 {
+            field.relax(0.75);
+        }
+        assert_eq!(field.mass.iter().sum::<Mass>(), before);
+        let measured = field
+            .heights
+            .iter()
+            .enumerate()
+            .map(|(i, &height)| f64::from(height) * f64::from(field.column_width(i)))
+            .sum::<f64>();
+        assert!((measured - area(before)).abs() < 0.0001);
+    }
+
+    #[test]
+    fn a_spike_settles_to_the_repose_slope() {
+        let mut field = field(62.0, 40.0);
+        field.write_mass(15, mass(68.0));
+        for _ in 0..180 {
+            field.relax(0.75);
+        }
+        assert!(field.heights[15] < 12.0);
+        assert!(
+            field
+                .heights
+                .windows(2)
+                .all(|pair| (pair[0] - pair[1]).abs()
+                    <= 1.501 + SLIDE_COHESION / (1.0 + (pair[0] + pair[1]) * 0.15))
+        );
+    }
+
+    #[test]
+    fn deposits_and_resizing_respect_the_depth_cap() {
+        let mut field = field(7.0, 3.25);
+        for center in 0..4 {
+            field.deposit(center, mass(80.0));
+        }
+        assert_eq!(field.heights, [3.25; 4]);
+        field.update(Surface {
+            rect: Rect {
+                width: 6.5,
+                ..field.surface.rect
+            },
+            ..field.surface
+        });
+        field.relax(0.75);
+        assert_eq!(field.heights, [3.25; 4]);
     }
 }

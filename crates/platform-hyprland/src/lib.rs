@@ -2,6 +2,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod windows;
+
 use std::ptr::NonNull;
 
 use raw_window_handle::{
@@ -40,7 +42,8 @@ use smithay_client_toolkit::{
     },
 };
 use wayland_backend::client::{Backend, WaylandError};
-use yuki_platform::{MonitorId, MonitorInfo, OverlayHost, Rect};
+pub use windows::{HyprlandWindows, IpcError};
+use yuki_platform::{MonitorId, MonitorInfo, OverlayHost, Rect, WindowInfo, WindowProvider};
 use yuki_render::{FlakeRenderer, Frame, Gpu};
 
 const SCALE_UNIT: u32 = 120;
@@ -67,9 +70,12 @@ pub enum Error {
     Signal(#[from] ctrlc::Error),
     #[error("could not flush Wayland requests")]
     Flush(#[from] WaylandError),
+    #[error(transparent)]
+    Ipc(#[from] IpcError),
 }
 
 pub trait FrameSource {
+    fn set_windows(&mut self, windows: &[WindowInfo], monitor: Option<MonitorInfo>);
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_>;
 }
 
@@ -90,6 +96,10 @@ pub fn run(
             signal.stop();
             signal.wakeup();
         }
+    })?;
+    let windows = HyprlandWindows::connect({
+        let signal = signal.clone();
+        move || signal.wakeup()
     })?;
 
     let mut host = WaylandHost {
@@ -112,6 +122,7 @@ pub fn run(
         animate,
         new_snow: Box::new(new_snow),
         overlays: Vec::new(),
+        windows,
         backend: connection.backend(),
         qh,
         signal,
@@ -139,6 +150,7 @@ struct WaylandHost {
     animate: bool,
     new_snow: Box<dyn Fn(MonitorId) -> Box<dyn FrameSource>>,
     overlays: Vec<Overlay>,
+    windows: HyprlandWindows,
     backend: Backend,
     qh: QueueHandle<Self>,
     signal: LoopSignal,
@@ -157,6 +169,7 @@ struct Overlay {
     fractional_scale: Option<u32>,
     last_frame: Option<((u32, u32), u32)>,
     frame_pending: bool,
+    window_revision: Option<u64>,
 }
 
 impl Drop for Overlay {
@@ -256,6 +269,7 @@ impl OverlayHost for WaylandHost {
             fractional_scale: None,
             last_frame: None,
             frame_pending: false,
+            window_revision: None,
         })
     }
 }
@@ -272,8 +286,23 @@ impl WaylandHost {
         if self.error.is_some() {
             return;
         }
+        for update in self.windows.changes() {
+            if let Err(error) = update {
+                tracing::warn!(%error, "could not refresh Hyprland windows");
+            }
+        }
         if let Some(gpu) = &self.gpu {
             for overlay in &mut self.overlays {
+                if overlay.window_revision != Some(self.windows.revision) {
+                    let monitor = self
+                        .outputs
+                        .info(&overlay.output)
+                        .and_then(|info| self.windows.monitor(info.name.as_deref()?));
+                    overlay
+                        .snow
+                        .set_windows(self.windows.known_windows(), monitor);
+                    overlay.window_revision = Some(self.windows.revision);
+                }
                 if let Err(error) = overlay.draw(gpu, &self.qh, self.animate) {
                     self.fail(error.into());
                     break;
@@ -385,6 +414,7 @@ impl OutputHandler for WaylandHost {
             return;
         };
         if let Some(overlay) = self.overlays.iter_mut().find(|o| o.output == output) {
+            overlay.window_revision = None;
             overlay.integer_scale = info.scale_factor.max(1) as u32;
             if let Some((width, height)) = info.logical_size {
                 overlay.output_size = (width.max(1) as u32, height.max(1) as u32);

@@ -1,42 +1,93 @@
 use std::time::Instant;
 
-use yuki_core::{COLUMN_WIDTH, Config, Rect, STEPS_PER_SECOND, Surface, World};
-use yuki_platform::MonitorId;
+use yuki_core::{
+    COLUMN_WIDTH, Config, Heightfield, PileConfig, Rect, STEPS_PER_SECOND, Surface, World,
+};
+use yuki_platform::{MonitorId, MonitorInfo, WindowInfo};
 use yuki_platform_hyprland::FrameSource;
-use yuki_render::{FlakeInstance, Frame, RectInstance, snow_strip};
+use yuki_render::{FlakeInstance, Frame, PileInstance};
 
 const STEP: f64 = 1.0 / STEPS_PER_SECOND as f64;
 
 pub struct Snow {
     monitor: MonitorId,
     count: u32,
+    pile: PileConfig,
     world: Option<World>,
+    surfaces: Vec<Surface>,
+    snow_line_offset: f32,
     instances: Vec<FlakeInstance>,
+    piles: Vec<PileInstance>,
+    profile: Vec<f32>,
+    sparkle_start: Option<Instant>,
     remainder: f64,
     last_frame: Option<Instant>,
-    debug: Option<DebugScene>,
+    fps: Option<(Instant, u32)>,
 }
 
 impl Snow {
-    pub fn new(monitor: MonitorId, count: u32, debug: bool) -> Self {
+    pub fn new(
+        monitor: MonitorId,
+        count: u32,
+        debug: bool,
+        pile: PileConfig,
+        sparkles: bool,
+        snow_line_offset: f32,
+    ) -> Self {
         Self {
             monitor,
             count,
+            pile,
             world: None,
+            surfaces: Vec::new(),
+            snow_line_offset,
             instances: Vec::with_capacity(count as usize),
+            piles: Vec::new(),
+            profile: Vec::new(),
+            sparkle_start: sparkles.then(Instant::now),
             remainder: 0.0,
             last_frame: None,
-            debug: debug.then(|| DebugScene {
-                size: (0, 0),
-                time: 0.0,
-                rects: Vec::new(),
-                fps: (Instant::now(), 0),
-            }),
+            fps: debug.then(|| (Instant::now(), 0)),
         }
     }
 }
 
 impl FrameSource for Snow {
+    fn set_windows(&mut self, windows: &[WindowInfo], monitor: Option<MonitorInfo>) {
+        if let Some(world) = &mut self.world {
+            world.release_surfaces(|id| {
+                windows
+                    .iter()
+                    .find(|window| window.id == id)
+                    .is_none_or(|window| {
+                        window.visible && monitor.is_some_and(|output| window.monitor != output.id)
+                    })
+            });
+        }
+        self.surfaces.clear();
+        if let Some(monitor) = monitor {
+            // Both IPC geometry and the layer surface use logical pixels.
+            self.surfaces.extend(
+                windows
+                    .iter()
+                    .filter(|window| window.visible && window.monitor == monitor.id)
+                    .map(|window| Surface {
+                        id: window.id,
+                        rect: Rect {
+                            x: (window.rect.x - monitor.rect.x) as f32,
+                            y: (window.rect.y - monitor.rect.y) as f32 + self.snow_line_offset,
+                            width: window.rect.width as f32,
+                            height: window.rect.height as f32 - self.snow_line_offset,
+                        },
+                        z_index: window.z_index,
+                    }),
+            );
+        }
+        if let Some(world) = &mut self.world {
+            world.set_surfaces(&self.surfaces);
+        }
+    }
+
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_> {
         let now = Instant::now();
         let elapsed = self
@@ -44,29 +95,22 @@ impl FrameSource for Snow {
             .replace(now)
             .map_or(0.0, |last| (now - last).as_secs_f64());
         let world = self.world.get_or_insert_with(|| {
-            World::new(
+            let mut world = World::new(
                 Config {
                     size,
                     flake_count: self.count,
+                    pile: self.pile,
                 },
                 self.monitor,
-            )
+            );
+            world.set_surfaces(&self.surfaces);
+            world
         });
         world.resize(size);
-        if let Some(debug) = &mut self.debug
-            && debug.size != size
-        {
-            debug.size = size;
-            debug.place_windows(world);
-        }
 
         // After an output wakes up, resume without replaying the missed frames.
         self.remainder += elapsed.min(0.1);
         while self.remainder >= STEP {
-            if let Some(debug) = &mut self.debug {
-                debug.time += STEP;
-                debug.place_windows(world);
-            }
             world.step(STEP as f32);
             self.remainder -= STEP;
         }
@@ -75,104 +119,82 @@ impl FrameSource for Snow {
         self.instances.clear();
         self.instances
             .extend(world.flakes().iter().zip(world.previous_positions()).map(
-                |(flake, previous)| {
-                    let [x, y] = flake.pos;
-                    FlakeInstance {
-                        pos: [
-                            previous[0] + (x - previous[0]) * t,
-                            previous[1] + (y - previous[1]) * t,
-                        ],
-                        size: flake.size,
-                        opacity: flake.opacity,
-                        depth: flake.depth,
-                    }
+                |(flake, previous)| FlakeInstance {
+                    pos: interpolate(previous, flake.pos, t),
+                    size: flake.size,
+                    opacity: flake.opacity,
+                    depth: flake.depth,
+                    aspect: 1.0,
                 },
             ));
+        self.instances
+            .extend(world.clumps().iter().map(|grain| FlakeInstance {
+                pos: interpolate(grain.previous_pos, grain.pos, t),
+                size: grain.render_width().max(3.4),
+                opacity: grain.opacity(),
+                depth: 1.0,
+                aspect: grain.aspect,
+            }));
+        self.piles.clear();
+        self.profile.clear();
+        let sparkle_time = self
+            .sparkle_start
+            .map_or(-1.0, |start| ((now - start).as_secs_f64() % 64.0) as f32);
+        for field in std::iter::once(world.ground()).chain(world.heightfields()) {
+            collect_pile(&mut self.piles, &mut self.profile, field, sparkle_time);
+        }
+        if let Some((start, frames)) = &mut self.fps {
+            if *frames == 0 {
+                *start = now;
+            }
+            *frames += 1;
+            let elapsed = (now - *start).as_secs_f64();
+            if elapsed >= 1.0 {
+                let fps = f64::from(*frames - 1) / elapsed;
+                tracing::info!(
+                    monitor = self.monitor,
+                    fps = format_args!("{fps:.1}"),
+                    "snow frame rate"
+                );
+                (*start, *frames) = (now, 1);
+            }
+        }
         Frame {
             flakes: &self.instances,
-            rects: if let Some(debug) = &mut self.debug {
-                debug.draw(world, self.monitor, now)
-            } else {
-                &[]
-            },
+            piles: &self.piles,
+            pile_heights: &self.profile,
         }
     }
 }
 
-struct DebugScene {
-    size: (u32, u32),
-    time: f64,
-    rects: Vec<RectInstance>,
-    fps: (Instant, u32),
+fn interpolate(from: [f32; 2], to: [f32; 2], t: f32) -> [f32; 2] {
+    [
+        from[0] + (to[0] - from[0]) * t,
+        from[1] + (to[1] - from[1]) * t,
+    ]
 }
 
-impl DebugScene {
-    fn place_windows(&self, world: &mut World) {
-        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
-        let layout = [
-            (0.10, 0.25, 0.26, 0.22),
-            (0.58, 0.40, 0.26, 0.23),
-            (0.25, 0.69, 0.34, 0.19),
-        ];
-        let surfaces = std::array::from_fn::<_, 3, _>(|index| {
-            let (x, y, w, h) = layout[index];
-            let sway = (self.time * 0.45 + index as f64 * 2.0).sin() as f32 * 0.045;
-            Surface {
-                id: index as u64,
-                rect: Rect {
-                    x: (x + sway) * width,
-                    y: y * height,
-                    width: w * width,
-                    height: h * height,
-                },
-                z_index: index as i32,
-            }
-        });
-        world.set_surfaces(&surfaces);
+fn collect_pile(
+    piles: &mut Vec<PileInstance>,
+    profile: &mut Vec<f32>,
+    field: &Heightfield,
+    sparkle_time: f32,
+) {
+    let surface = field.surface();
+    let Rect { x, y, width, .. } = surface.rect;
+    let start = profile.len();
+    profile.extend(field.profile());
+    let max_height = profile[start..].iter().copied().fold(0.0, f32::max);
+    if max_height == 0.0 {
+        profile.truncate(start);
+        return;
     }
-
-    fn draw(&mut self, world: &World, monitor: MonitorId, now: Instant) -> &[RectInstance] {
-        self.rects.clear();
-        for field in world.heightfields() {
-            let Rect {
-                x,
-                y,
-                width,
-                height,
-            } = field.surface().rect;
-            let stroke = 1.0_f32.min(width * 0.25).min(height * 0.25);
-            for (pos, size) in [
-                ([x, y], [width, stroke]),
-                ([x, y + height - stroke], [width, stroke]),
-                ([x, y + stroke], [stroke, height - 2.0 * stroke]),
-                (
-                    [x + width - stroke, y + stroke],
-                    [stroke, height - 2.0 * stroke],
-                ),
-            ] {
-                self.rects.push(RectInstance::outline(pos, size, 0.45));
-            }
-            snow_strip(
-                &mut self.rects,
-                [x, y],
-                width,
-                COLUMN_WIDTH,
-                field.heights(),
-            );
-        }
-
-        let (start, frames) = &mut self.fps;
-        if *frames == 0 {
-            *start = now;
-        }
-        *frames += 1;
-        let elapsed = (now - *start).as_secs_f64();
-        if elapsed >= 1.0 {
-            let fps = f64::from(*frames - 1) / elapsed;
-            tracing::info!(monitor, fps = format_args!("{fps:.1}"), "snow frame rate");
-            *start = now;
-            *frames = 1;
-        }
-        &self.rects
-    }
+    piles.push(PileInstance {
+        origin: [x, y],
+        size: [width, max_height],
+        column_width: COLUMN_WIDTH,
+        samples: [start as u32, (profile.len() - start) as u32],
+        seed: (surface.id % 1021) as u32,
+        sparkle_time,
+    });
 }

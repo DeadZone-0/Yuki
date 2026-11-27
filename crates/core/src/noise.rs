@@ -9,11 +9,26 @@ pub(crate) fn curl(x: f32, y: f32, seed: u32) -> [f32; 2] {
     let b = value(right, top, seed);
     let c = value(left, bottom, seed);
     let d = value(right, bottom, seed);
-    let sx = tx * tx * (3.0 - 2.0 * tx);
-    let sy = ty * ty * (3.0 - 2.0 * ty);
-    let dx = 6.0 * tx * (1.0 - tx) * mix(b - a, d - c, sy);
-    let dy = 6.0 * ty * (1.0 - ty) * mix(c - a, d - b, sx);
+    let dx = fade_slope(tx) * mix(b - a, d - c, fade(ty));
+    let dy = fade_slope(ty) * mix(c - a, d - b, fade(tx));
     [dy, -dx]
+}
+
+pub(crate) fn drift(t: f32, seed: u32) -> f32 {
+    let cell = t.floor();
+    let index = cell as i32;
+    let a = value(index, 0, seed);
+    let b = value(index.wrapping_add(1), 0, seed);
+    2.0 * mix(a, b, fade(t - cell)) - 1.0
+}
+
+fn fade(t: f32) -> f32 {
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
+fn fade_slope(t: f32) -> f32 {
+    let edge = t * (1.0 - t);
+    30.0 * edge * edge
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
