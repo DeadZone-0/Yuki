@@ -7,7 +7,7 @@ mod surface;
 pub use clump::Clump;
 pub use surface::{COLUMN_WIDTH, Heightfield, Rect, Surface};
 
-use rand::{Rng, SeedableRng};
+use rand::{Rng, SeedableRng, seq::SliceRandom};
 use rand_pcg::Pcg32;
 use surface::{Mass, mass};
 
@@ -17,6 +17,7 @@ pub const STEPS_PER_SECOND: u32 = 120;
 const MARGIN: f32 = 24.0;
 const GRAVITY: f32 = 90.0;
 const WIND: f32 = 6.0;
+const CLOSE_RELEASE_TIME: f64 = 0.3;
 const LAYERS: [(f32, f32, f32); 3] = [(2.5, 0.30, 0.0), (4.0, 0.55, 0.5), (6.5, 0.75, 1.0)];
 
 pub struct Config {
@@ -78,6 +79,7 @@ pub struct World {
     heightfields: Vec<Heightfield>,
     ground: Heightfield,
     clumps: Vec<Clump>,
+    pending_clumps: Vec<(f64, Clump)>,
     slope: f32,
     max_depth: f32,
     pile_ticks: u8,
@@ -138,6 +140,7 @@ impl World {
             heightfields: Vec::new(),
             ground: Heightfield::ground(size, max_depth),
             clumps: Vec::new(),
+            pending_clumps: Vec::new(),
             slope: angle.to_radians().tan(),
             max_depth,
             pile_ticks: 0,
@@ -165,12 +168,9 @@ impl World {
         &self.clumps
     }
 
-    /// Updates the visible ledges. Use `release_surfaces` first to drop snow from closing windows.
+    /// Updates the visible ledges. Take hidden or closing piles before calling this.
     pub fn set_surfaces(&mut self, surfaces: &[Surface]) {
-        let valid = |surface: &&Surface| {
-            let rect = surface.rect;
-            rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.width > 0.0
-        };
+        let valid = |surface: &&Surface| surface.rect.valid_ledge();
         self.heightfields.retain(|field| {
             surfaces
                 .iter()
@@ -193,14 +193,32 @@ impl World {
             .sort_unstable_by_key(|field| (field.surface.z_index, field.surface.id));
     }
 
-    pub fn release_surfaces(&mut self, mut release: impl FnMut(u64) -> bool) {
-        self.heightfields.retain_mut(|field| {
-            if release(field.surface.id) {
-                field.release(1.0, &mut self.clumps);
-                return false;
-            }
-            true
-        });
+    pub fn take_surfaces(&mut self, mut take: impl FnMut(u64) -> bool) -> Vec<Heightfield> {
+        self.heightfields
+            .extract_if(.., |field| take(field.surface.id))
+            .collect()
+    }
+
+    pub fn restore_surface(&mut self, mut field: Heightfield, surface: Surface) {
+        if surface.rect.valid_ledge() {
+            field.restore(surface, &mut self.clumps);
+            self.heightfields.push(field);
+        }
+    }
+
+    pub fn close_pile(&mut self, mut field: Heightfield) {
+        let first = self.clumps.len();
+        field.release(1.0, &mut self.clumps);
+        let released = &mut self.clumps[first..];
+        // Shuffle the release order so the fall travels across the whole ledge.
+        released.shuffle(&mut Pcg32::seed_from_u64(field.surface.id));
+        let interval = CLOSE_RELEASE_TIME / released.len().saturating_sub(1).max(1) as f64;
+        self.pending_clumps.extend(
+            self.clumps
+                .drain(first..)
+                .enumerate()
+                .map(|(index, grain)| (self.time + index as f64 * interval, grain)),
+        );
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -220,7 +238,11 @@ impl World {
             scale_position(&mut motion.previous_pos);
         }
         self.clumps.retain(|clump| !clump.settling());
-        for clump in &mut self.clumps {
+        for clump in self
+            .clumps
+            .iter_mut()
+            .chain(self.pending_clumps.iter_mut().map(|(_, grain)| grain))
+        {
             scale_position(&mut clump.pos);
             scale_position(&mut clump.previous_pos);
         }
@@ -235,6 +257,11 @@ impl World {
         }
 
         self.time += f64::from(dt);
+        self.clumps.extend(
+            self.pending_clumps
+                .extract_if(.., |(due, _)| *due <= self.time)
+                .map(|(_, grain)| grain),
+        );
         let time = self.time as f32;
         let (width, height) = (self.size.0 as f32, self.size.1 as f32);
 
@@ -334,6 +361,7 @@ impl World {
         }
         for field in fields {
             let window_speed = field.horizontal_speed(dt);
+            field.slosh(dt);
             if self.pile_ticks == 0 {
                 field.relax(self.slope);
             }
@@ -565,9 +593,17 @@ mod tests {
             [58.5, 40.0],
             flake_mass(4.0)
         ));
+        let saved = world.take_surfaces(|id| id == 1).pop().unwrap();
+        let mass = saved.total_mass();
         world.set_surfaces(&[]);
         assert!(world.heightfields().is_empty());
         assert!(world.clumps().is_empty());
+        let moved = surface(1, 20.0, 60.0, 0);
+        world.restore_surface(saved, moved);
+        world.set_surfaces(&[moved, surface(2, 20.0, 70.0, 0)]);
+        assert_eq!(world.heightfields()[0].total_mass(), mass);
+        assert_eq!(world.heightfields()[0].surface().rect.y, 60.0);
+        assert_eq!(world.heightfields()[1].total_mass(), 0);
     }
 
     #[test]
@@ -589,23 +625,59 @@ mod tests {
         let shed = world.clumps().len();
         assert!(shed > 0);
 
-        world.release_surfaces(|id| id == 1);
+        let closed = world.take_surfaces(|id| id == 1).pop().unwrap();
+        world.close_pile(closed);
         assert!(world.heightfields().is_empty());
-        assert!(world.clumps().len() > shed);
+        assert_eq!(world.clumps().len(), shed);
         assert!(
-            world.clumps()[shed..]
+            world
+                .pending_clumps
                 .iter()
-                .all(|grain| grain.pos[0] >= 145.0)
+                .all(|(_, grain)| grain.pos[0] >= 145.0)
         );
         assert_eq!(
-            world.clumps().iter().map(|grain| grain.mass).sum::<Mass>(),
-            total
+            world
+                .pending_clumps
+                .iter()
+                .map(|(_, grain)| grain.mass)
+                .sum::<Mass>(),
+            remaining
         );
+        let pending = world.pending_clumps.len();
+        for _ in 0..18 {
+            world.step(DT);
+        }
+        assert!((1..pending).contains(&world.pending_clumps.len()));
+        for _ in 0..19 {
+            world.step(DT);
+        }
+        assert!(world.pending_clumps.is_empty());
         for _ in 0..600 {
             world.step(DT);
         }
         assert!(world.clumps().is_empty());
         assert_eq!(world.ground().total_mass(), total);
+    }
+
+    #[test]
+    fn closing_snow_lands_on_lower_windows() {
+        let mut world = world((300, 300), 0);
+        let mut upper = surface(1, 90.0, 30.0, 0);
+        upper.rect.width = 60.0;
+        let mut lower = surface(2, 10.0, 100.0, 0);
+        lower.rect.width = 220.0;
+        world.set_surfaces(&[upper, lower]);
+        for column in 2..28 {
+            world.heightfields[0].deposit(column, mass(4.0));
+        }
+        let closed = world.take_surfaces(|id| id == 1).pop().unwrap();
+        let input = closed.total_mass();
+        world.close_pile(closed);
+        for _ in 0..360 {
+            world.step(DT);
+        }
+        assert_eq!(world.heightfields()[0].total_mass(), input);
+        assert_eq!(world.ground().total_mass(), 0);
     }
 
     #[test]

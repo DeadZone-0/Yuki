@@ -52,6 +52,7 @@ fn main() -> anyhow::Result<()> {
         repose_angle: args.repose_angle,
         max_depth: args.max_pile_depth,
     };
+    let parked = snow::ParkedPiles::default();
     tracing_subscriber::fmt::init();
     yuki_platform_hyprland::run(
         args.flakes,
@@ -64,6 +65,7 @@ fn main() -> anyhow::Result<()> {
                 pile,
                 !args.no_sparkles,
                 args.snow_line_offset,
+                parked.clone(),
             ))
         },
     )?;

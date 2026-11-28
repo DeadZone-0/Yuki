@@ -291,18 +291,21 @@ impl WaylandHost {
                 tracing::warn!(%error, "could not refresh Hyprland windows");
             }
         }
+        // Let every output park its old piles before another output can draw them.
+        for overlay in &mut self.overlays {
+            if overlay.window_revision != Some(self.windows.revision) {
+                let monitor = self
+                    .outputs
+                    .info(&overlay.output)
+                    .and_then(|info| self.windows.monitor(info.name.as_deref()?));
+                overlay
+                    .snow
+                    .set_windows(self.windows.known_windows(), monitor);
+                overlay.window_revision = Some(self.windows.revision);
+            }
+        }
         if let Some(gpu) = &self.gpu {
             for overlay in &mut self.overlays {
-                if overlay.window_revision != Some(self.windows.revision) {
-                    let monitor = self
-                        .outputs
-                        .info(&overlay.output)
-                        .and_then(|info| self.windows.monitor(info.name.as_deref()?));
-                    overlay
-                        .snow
-                        .set_windows(self.windows.known_windows(), monitor);
-                    overlay.window_revision = Some(self.windows.revision);
-                }
                 if let Err(error) = overlay.draw(gpu, &self.qh, self.animate) {
                     self.fail(error.into());
                     break;

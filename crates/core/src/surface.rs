@@ -26,6 +26,12 @@ pub struct Rect {
     pub height: f32,
 }
 
+impl Rect {
+    pub fn valid_ledge(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.width.is_finite() && self.width > 0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
     pub id: u64,
@@ -41,7 +47,9 @@ pub struct Heightfield {
     max_depth: f32,
     max_height: f32,
     previous_x: f32,
-    last_move: Option<f64>,
+    last_move: Option<(f64, f32)>,
+    slosh_offset: f32,
+    slosh_speed: f32,
     slide_direction: Vec<i8>,
     edge_sliding: [bool; 2],
     impact_overflow: [Mass; 2],
@@ -58,6 +66,8 @@ impl Heightfield {
             max_height: 0.0,
             previous_x: surface.rect.x,
             last_move: None,
+            slosh_offset: 0.0,
+            slosh_speed: 0.0,
             slide_direction: Vec::new(),
             edge_sliding: [false; 2],
             impact_overflow: [0; 2],
@@ -90,7 +100,7 @@ impl Heightfield {
         }
     }
 
-    pub(crate) fn update(&mut self, surface: Surface) {
+    fn update(&mut self, surface: Surface) {
         let width_changed = self.surface.rect.width != surface.rect.width;
         self.surface = surface;
         if !width_changed && !self.mass.is_empty() {
@@ -113,15 +123,121 @@ impl Heightfield {
         let dx = surface.rect.x - old.x;
         let dy = surface.rect.y - old.y;
         if dx != 0.0 || dy != 0.0 {
-            let elapsed = self.last_move.replace(now).map_or(0.25, |last| now - last);
-            // Upward motion presses snow into the ledge. Downward motion can pull it away.
-            let speed = dx.hypot(dy.max(0.0)) / elapsed.clamp(0.08, 0.25) as f32;
-            let fraction = ((speed - 170.0) / 480.0).clamp(0.0, 1.0);
+            let (elapsed, old_speed) = self
+                .last_move
+                .map(|(last, speed)| (now - last, speed))
+                .filter(|(elapsed, _)| *elapsed <= 0.3)
+                .unwrap_or((0.25, 0.0));
+            let dt = elapsed.clamp(0.045, 0.25) as f32;
+            let speed = dx / dt;
+            let acceleration = (speed - old_speed) / dt;
+            self.last_move = Some((now, speed));
+            self.slosh_speed = (self.slosh_speed - acceleration * dt * 0.40).clamp(-135.0, 135.0);
+            // A downward jerk can pull the ledge out from under the pile.
+            let shock = acceleration.hypot(dy.max(0.0) / (dt * dt));
+            let fraction = ((shock - 950.0) / 4200.0).clamp(0.0, 0.85);
             if fraction > 0.0 {
                 self.release(fraction, grains);
             }
         }
+        self.resize_to(surface, grains);
+    }
+
+    pub(crate) fn restore(&mut self, surface: Surface, grains: &mut Vec<Clump>) {
+        self.last_move = None;
+        self.slosh_offset = 0.0;
+        self.slosh_speed = 0.0;
+        self.previous_x = surface.rect.x;
+        self.resize_to(surface, grains);
+    }
+
+    fn resize_to(&mut self, surface: Surface, grains: &mut Vec<Clump>) {
+        let old = self.surface.rect;
+        if old.width == surface.rect.width {
+            self.surface = surface;
+            return;
+        }
+        let source = std::mem::take(&mut self.mass);
         self.update(surface);
+        let total: Mass = source.iter().sum();
+        let scale = f64::from(old.width) / f64::from(surface.rect.width);
+        let column_width = f64::from(COLUMN_WIDTH);
+        let mut old_column = 0;
+        let mut prefix = 0;
+        let mut assigned = 0;
+        let mut overflow = 0;
+        // Integrate the old profile at each new boundary so rounding never loses mass.
+        for column in 0..self.mass.len() {
+            let end = if column + 1 == self.mass.len() {
+                total
+            } else {
+                let boundary = (column + 1) as f64 * column_width * scale;
+                while old_column + 1 < source.len()
+                    && (old_column + 1) as f64 * column_width <= boundary
+                {
+                    prefix += source[old_column];
+                    old_column += 1;
+                }
+                let left = old_column as f64 * column_width;
+                let span = (f64::from(old.width) - left).min(column_width);
+                prefix
+                    + (source[old_column] as f64 * ((boundary - left) / span).clamp(0.0, 1.0))
+                        as Mass
+            };
+            let available = end - assigned + overflow;
+            assigned = end;
+            let stored = available.min(self.capacity(column));
+            self.write_mass(column, stored);
+            overflow = available - stored;
+        }
+        for column in (0..self.mass.len()).rev() {
+            if overflow == 0 {
+                break;
+            }
+            let added = overflow.min(self.capacity(column) - self.mass[column]);
+            self.write_mass(column, self.mass[column] + added);
+            overflow -= added;
+        }
+        if overflow > 0 {
+            let rect = surface.rect;
+            let (x, direction) = if rect.x > old.x {
+                (rect.x, -1.0)
+            } else {
+                (rect.x + rect.width, 1.0)
+            };
+            grains.extend(Clump::shed_layer(
+                [x, rect.y - self.max_depth],
+                rect.y,
+                direction,
+                0.0,
+                overflow,
+            ));
+        }
+    }
+
+    pub(crate) fn slosh(&mut self, dt: f32) {
+        if self.slosh_offset.abs() + self.slosh_speed.abs() < 0.01 {
+            return;
+        }
+        let dt = dt.min(1.0 / 30.0);
+        self.slosh_speed += (-42.0 * self.slosh_offset - 9.0 * self.slosh_speed) * dt;
+        let shift = self.slosh_speed * dt;
+        self.slosh_offset += shift;
+        let pairs = self.mass.len() - 1;
+        for index in 0..pairs {
+            let (from, to) = if shift < 0.0 {
+                (index + 1, index)
+            } else {
+                (pairs - index - 1, pairs - index)
+            };
+            let fraction = (shift.abs() / self.column_width(from)).min(1.0);
+            let moved = ((self.mass[from] as f64 * f64::from(fraction)) as Mass)
+                .min(self.capacity(to) - self.mass[to]);
+            if moved > 0 {
+                self.write_mass(from, self.mass[from] - moved);
+                self.write_mass(to, self.mass[to] + moved);
+            }
+        }
     }
 
     pub(crate) fn release(&mut self, fraction: f32, grains: &mut Vec<Clump>) {
@@ -606,14 +722,83 @@ mod tests {
             field.deposit(center, mass(80.0));
         }
         assert_eq!(field.heights, [3.25; 4]);
-        field.update(Surface {
+        let before = field.total_mass();
+        let mut grains = Vec::new();
+        field.resize_to(
+            Surface {
+                rect: Rect {
+                    width: 6.5,
+                    ..field.surface.rect
+                },
+                ..field.surface
+            },
+            &mut grains,
+        );
+        field.relax(0.75);
+        assert_eq!(field.heights, [3.25; 4]);
+        assert!(!grains.is_empty());
+        assert!(grains.iter().all(|grain| grain.pos[0] > 6.5));
+        assert_eq!(
+            before,
+            field.total_mass() + grains.iter().map(|grain| grain.mass).sum::<Mass>()
+        );
+    }
+
+    #[test]
+    fn resizing_resamples_partial_columns_and_keeps_mass_when_it_fits() {
+        let mut field = field(11.5, 40.0);
+        field.write_mass(2, mass(12.1254));
+        field.write_mass(5, mass(5.0039));
+        let before = field.total_mass();
+        let mut grains = Vec::new();
+        for width in [21.5, 7.25, 12.0] {
+            let resized = Surface {
+                rect: Rect {
+                    width,
+                    ..field.surface.rect
+                },
+                ..field.surface
+            };
+            field.resize_to(resized, &mut grains);
+            assert_eq!(field.total_mass(), before);
+            assert!(grains.is_empty());
+        }
+        assert!(
+            field.heights[..2]
+                .iter()
+                .all(|&height| height < field.heights[2])
+        );
+    }
+
+    #[test]
+    fn acceleration_shifts_snow_toward_the_trailing_side() {
+        let mut field = field(80.0, 40.0);
+        field.write_mass(20, mass(6.0));
+        let before = field.total_mass();
+        let moved = Surface {
             rect: Rect {
-                width: 6.5,
+                x: 12.0,
                 ..field.surface.rect
             },
             ..field.surface
-        });
-        field.relax(0.75);
-        assert_eq!(field.heights, [3.25; 4]);
+        };
+        let mut grains = Vec::new();
+        field.move_to(moved, 0.0, &mut grains);
+        for _ in 0..20 {
+            field.slosh(DT);
+        }
+        let moment: Mass = field
+            .mass
+            .iter()
+            .enumerate()
+            .map(|(column, &stored)| column as Mass * stored)
+            .sum();
+        assert!(moment < before * 20 - before / 2);
+        for _ in 0..240 {
+            field.slosh(DT);
+        }
+        assert!(field.slosh_speed.abs() < 0.01);
+        assert_eq!(field.total_mass(), before);
+        assert!(grains.is_empty());
     }
 }

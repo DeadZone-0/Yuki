@@ -1,13 +1,15 @@
-use std::time::Instant;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
 
 use yuki_core::{
     COLUMN_WIDTH, Config, Heightfield, PileConfig, Rect, STEPS_PER_SECOND, Surface, World,
 };
-use yuki_platform::{MonitorId, MonitorInfo, WindowInfo};
+use yuki_platform::{MonitorId, MonitorInfo, WindowId, WindowInfo};
 use yuki_platform_hyprland::FrameSource;
 use yuki_render::{FlakeInstance, Frame, PileInstance};
 
 const STEP: f64 = 1.0 / STEPS_PER_SECOND as f64;
+
+pub type ParkedPiles = Rc<RefCell<BTreeMap<WindowId, (MonitorId, Heightfield)>>>;
 
 pub struct Snow {
     monitor: MonitorId,
@@ -15,6 +17,8 @@ pub struct Snow {
     pile: PileConfig,
     world: Option<World>,
     surfaces: Vec<Surface>,
+    surfaces_changed: bool,
+    parked: ParkedPiles,
     snow_line_offset: f32,
     instances: Vec<FlakeInstance>,
     piles: Vec<PileInstance>,
@@ -33,6 +37,7 @@ impl Snow {
         pile: PileConfig,
         sparkles: bool,
         snow_line_offset: f32,
+        parked: ParkedPiles,
     ) -> Self {
         Self {
             monitor,
@@ -40,6 +45,8 @@ impl Snow {
             pile,
             world: None,
             surfaces: Vec::new(),
+            surfaces_changed: false,
+            parked,
             snow_line_offset,
             instances: Vec::with_capacity(count as usize),
             piles: Vec::new(),
@@ -54,16 +61,6 @@ impl Snow {
 
 impl FrameSource for Snow {
     fn set_windows(&mut self, windows: &[WindowInfo], monitor: Option<MonitorInfo>) {
-        if let Some(world) = &mut self.world {
-            world.release_surfaces(|id| {
-                windows
-                    .iter()
-                    .find(|window| window.id == id)
-                    .is_none_or(|window| {
-                        window.visible && monitor.is_some_and(|output| window.monitor != output.id)
-                    })
-            });
-        }
         self.surfaces.clear();
         if let Some(monitor) = monitor {
             // Both IPC geometry and the layer surface use logical pixels.
@@ -80,11 +77,29 @@ impl FrameSource for Snow {
                             height: window.rect.height as f32 - self.snow_line_offset,
                         },
                         z_index: window.z_index,
-                    }),
+                    })
+                    .filter(|surface| surface.rect.valid_ledge()),
             );
         }
+        self.surfaces_changed = true;
         if let Some(world) = &mut self.world {
-            world.set_surfaces(&self.surfaces);
+            let exists = |id| windows.iter().any(|window| window.id == id);
+            let mut parked = self.parked.borrow_mut();
+            for (_, (_, pile)) in
+                parked.extract_if(.., |&id, (owner, _)| *owner == self.monitor && !exists(id))
+            {
+                world.close_pile(pile);
+            }
+            let departed =
+                world.take_surfaces(|id| !self.surfaces.iter().any(|surface| surface.id == id));
+            for pile in departed {
+                let id = pile.surface().id;
+                if exists(id) {
+                    parked.insert(id, (self.monitor, pile));
+                } else {
+                    world.close_pile(pile);
+                }
+            }
         }
     }
 
@@ -95,18 +110,26 @@ impl FrameSource for Snow {
             .replace(now)
             .map_or(0.0, |last| (now - last).as_secs_f64());
         let world = self.world.get_or_insert_with(|| {
-            let mut world = World::new(
+            World::new(
                 Config {
                     size,
                     flake_count: self.count,
                     pile: self.pile,
                 },
                 self.monitor,
-            );
-            world.set_surfaces(&self.surfaces);
-            world
+            )
         });
         world.resize(size);
+        if self.surfaces_changed {
+            let mut parked = self.parked.borrow_mut();
+            for &surface in &self.surfaces {
+                if let Some((_, pile)) = parked.remove(&surface.id) {
+                    world.restore_surface(pile, surface);
+                }
+            }
+            world.set_surfaces(&self.surfaces);
+            self.surfaces_changed = false;
+        }
 
         // After an output wakes up, resume without replaying the missed frames.
         self.remainder += elapsed.min(0.1);
