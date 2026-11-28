@@ -526,4 +526,3 @@ mod tests {
         assert!(!affects_windows(b"windowtitlev2>\n"));
     }
 }
-c
