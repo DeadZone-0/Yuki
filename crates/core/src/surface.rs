@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::clump::{CLUMP_GRAVITY, Clump};
 
 const SLIDE_COHESION: f32 = 1.25;
@@ -54,6 +56,7 @@ pub struct Heightfield {
     edge_sliding: [bool; 2],
     impact_overflow: [Mass; 2],
     ground: bool,
+    visible: Vec<Range<f32>>,
 }
 
 impl Heightfield {
@@ -72,6 +75,7 @@ impl Heightfield {
             edge_sliding: [false; 2],
             impact_overflow: [0; 2],
             ground: false,
+            visible: Vec::new(),
         };
         field.update(surface);
         field
@@ -83,8 +87,10 @@ impl Heightfield {
         field
     }
 
-    pub(crate) fn resize_ground(&mut self, size: (u32, u32)) {
-        self.update(Self::ground_surface(size));
+    pub(crate) fn resize_ground(&mut self, size: (u32, u32), inset: f32) {
+        let mut surface = Self::ground_surface(size);
+        surface.rect.y = (surface.rect.y - inset).max(0.0);
+        self.update(surface);
     }
 
     fn ground_surface((width, height): (u32, u32)) -> Surface {
@@ -106,6 +112,8 @@ impl Heightfield {
         if !width_changed && !self.mass.is_empty() {
             return;
         }
+        self.visible.clear();
+        self.visible.push(0.0..surface.rect.width);
 
         let count = (surface.rect.width / COLUMN_WIDTH).ceil().max(1.0) as usize;
         self.slide_direction.resize(count - 1, 0);
@@ -298,6 +306,48 @@ impl Heightfield {
         self.surface
     }
 
+    pub fn visible_ranges(&self) -> &[Range<f32>] {
+        &self.visible
+    }
+
+    pub(crate) fn set_occluders(&mut self, surfaces: &[Surface]) {
+        let rect = self.surface.rect;
+        self.visible.clear();
+        self.visible.push(0.0..rect.width);
+        for surface in surfaces {
+            let other = surface.rect;
+            if surface.z_index <= self.surface.z_index
+                || !(other.y..other.y + other.height).contains(&rect.y)
+            {
+                continue;
+            }
+            let start = other.x - rect.x;
+            let end = start + other.width;
+            if end <= 0.0 || start >= rect.width || end <= start {
+                continue;
+            }
+            let mut index = 0;
+            while index < self.visible.len() {
+                let range = &mut self.visible[index];
+                if start >= range.end || end <= range.start {
+                    index += 1;
+                    continue;
+                }
+                let right = end..range.end;
+                if start > range.start {
+                    range.end = start;
+                    index += 1;
+                } else {
+                    self.visible.remove(index);
+                }
+                if right.start < right.end {
+                    self.visible.insert(index, right);
+                    break;
+                }
+            }
+        }
+    }
+
     /// Column heights in logical pixels, left to right from the window origin.
     pub fn heights(&self) -> &[f32] {
         &self.heights
@@ -334,7 +384,12 @@ impl Heightfield {
         let Rect { x, y, width, .. } = self.surface.rect;
         let min_x = start[0].min(end[0]) - x;
         let max_x = start[0].max(end[0]) - x;
-        if max_x < 0.0 || min_x >= width || end[1] < y - self.max_height || start[1] > y {
+        if self.visible.is_empty()
+            || max_x < 0.0
+            || min_x >= width
+            || end[1] < y - self.max_height
+            || start[1] > y
+        {
             return None;
         }
 
@@ -360,6 +415,7 @@ impl Heightfield {
             if t <= 1.0
                 && local_x >= left
                 && local_x < right
+                && self.visible.iter().any(|range| range.contains(&local_x))
                 && hit.is_none_or(|(best, _)| t < best)
             {
                 hit = Some((t, column));
@@ -371,9 +427,9 @@ impl Heightfield {
     pub(crate) fn deposit(&mut self, column: usize, mass: Mass) {
         let column = column as isize;
         let neighbor = mass / 4;
-        self.deposit_at(column - 1, neighbor);
-        self.deposit_at(column, mass - 2 * neighbor);
-        self.deposit_at(column + 1, neighbor);
+        self.deposit_at(column - 1, neighbor, column);
+        self.deposit_at(column, mass - 2 * neighbor, column);
+        self.deposit_at(column + 1, neighbor, column);
     }
 
     pub(crate) fn spread_impact(&mut self, column: usize, mass: Mass, radius: usize) {
@@ -391,13 +447,13 @@ impl Heightfield {
         for i in first..=last {
             let added =
                 (u128::from(mass) * u128::from(weight(i)) / u128::from(total_weight)) as Mass;
-            self.deposit_at(i, added);
+            self.deposit_at(i, added, column);
             distributed += added;
         }
-        self.deposit_at(column, mass - distributed);
+        self.deposit_at(column, mass - distributed, column);
     }
 
-    fn deposit_at(&mut self, column: isize, mass: Mass) {
+    fn deposit_at(&mut self, column: isize, mass: Mass, contact: isize) {
         let last = self.mass.len() as isize - 1;
         if !self.ground {
             // Queue snow that misses the ledge for the next spill.
@@ -410,7 +466,18 @@ impl Heightfield {
                 return;
             }
         }
-        let column = column.clamp(0, last) as usize;
+        let mut column = column.clamp(0, last) as usize;
+        if column as isize != contact && !self.ground {
+            let left = column as f32 * COLUMN_WIDTH;
+            let right = left + self.column_width(column);
+            if !self
+                .visible
+                .iter()
+                .any(|range| left < range.end && right > range.start)
+            {
+                column = contact as usize;
+            }
+        }
         let stored = self.mass[column]
             .saturating_add(mass)
             .min(self.capacity(column));
@@ -482,6 +549,15 @@ impl Heightfield {
                 .into_iter()
                 .enumerate()
         {
+            if !self.visible.iter().any(|range| {
+                if edge == 0 {
+                    range.start == 0.0
+                } else {
+                    range.end == width
+                }
+            }) {
+                continue;
+            }
             let impact = std::mem::take(&mut self.impact_overflow[edge]);
             if impact > 0 {
                 let top = y - self.profile_height(boundary);
@@ -596,6 +672,38 @@ mod tests {
     }
 
     const DT: f32 = 1.0 / crate::STEPS_PER_SECOND as f32;
+
+    #[test]
+    fn higher_windows_mask_ledge_ranges_without_erasing_snow() {
+        let mut field = field(20.0, 40.0);
+        field.write_mass(5, mass(8.0));
+        let before = field.total_mass();
+        let upper = |x, width, z_index| Surface {
+            id: 2,
+            rect: Rect {
+                x,
+                y: 28.0,
+                width,
+                height: 30.0,
+            },
+            z_index,
+        };
+        field.set_occluders(&[
+            upper(5.5, 7.0, 1),
+            upper(11.5, 3.0, 2),
+            upper(0.0, 20.0, -1),
+        ]);
+        assert_eq!(field.visible_ranges(), &[0.0..5.5, 14.5..20.0]);
+        assert!(field.landing([5.25, 25.0], [5.25, 41.0]).is_some());
+        assert!(field.landing([5.5, 25.0], [5.5, 41.0]).is_none());
+        assert!(field.landing([11.0, 25.0], [11.0, 41.0]).is_none());
+        field.deposit(2, mass(8.0));
+        assert_eq!(field.mass[3], 0);
+        assert_eq!(field.mass[5], before);
+        field.set_occluders(&[]);
+        assert!(field.landing([11.0, 25.0], [11.0, 41.0]).is_some());
+        assert_eq!(field.total_mass(), before + mass(8.0));
+    }
 
     #[test]
     fn cohesion_holds_a_shallow_rim_until_an_avalanche_starts() {

@@ -19,9 +19,12 @@ fn pile_vertex(
     @location(3) samples: vec2u,
     @location(4) seed: u32,
     @location(5) sparkle_time: f32,
+    @location(6) clip_x: vec2f,
 ) -> PileVertex {
     let corner = array(vec2f(0, 0), vec2f(1, 0), vec2f(0, 1), vec2f(1, 1))[index];
-    let local = mix(vec2f(-2.0, size.y + 2.0), vec2f(size.x + 2.0, -2.0), corner);
+    let left = select(clip_x.x, -2.0, clip_x.x == 0.0);
+    let right = select(clip_x.y, size.x + 2.0, clip_x.y == size.x);
+    let local = mix(vec2f(left, size.y + 2.0), vec2f(right, -2.0), corner);
     let position = (origin + vec2f(local.x, -local.y)) * pixels_to_clip + vec2f(-1, 1);
     return PileVertex(vec4f(position, 0, 1), local, size.x, column_width, samples, seed, sparkle_time);
 }

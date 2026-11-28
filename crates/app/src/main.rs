@@ -3,6 +3,8 @@
 use clap::Parser;
 
 #[cfg(all(target_os = "linux", feature = "hyprland"))]
+mod config;
+#[cfg(all(target_os = "linux", feature = "hyprland"))]
 mod snow;
 
 #[derive(Parser)]
@@ -31,6 +33,10 @@ struct Args {
     /// Snow-line offset in logical pixels. Positive values move it down.
     #[arg(long, default_value_t = -2.0, allow_negative_numbers = true)]
     snow_line_offset: f32,
+
+    /// TOML file with window rules.
+    #[arg(long)]
+    config: Option<std::path::PathBuf>,
 }
 
 #[cfg(all(target_os = "linux", feature = "hyprland"))]
@@ -48,10 +54,7 @@ fn main() -> anyhow::Result<()> {
         args.snow_line_offset.is_finite(),
         "--snow-line-offset must be finite"
     );
-    let pile = yuki_core::PileConfig {
-        repose_angle: args.repose_angle,
-        max_depth: args.max_pile_depth,
-    };
+    let rules = std::rc::Rc::new(config::WindowRules::load(args.config.as_deref())?);
     let parked = snow::ParkedPiles::default();
     tracing_subscriber::fmt::init();
     yuki_platform_hyprland::run(
@@ -60,11 +63,8 @@ fn main() -> anyhow::Result<()> {
         move |monitor| {
             Box::new(snow::Snow::new(
                 monitor,
-                args.flakes,
-                args.debug,
-                pile,
-                !args.no_sparkles,
-                args.snow_line_offset,
+                &args,
+                rules.clone(),
                 parked.clone(),
             ))
         },

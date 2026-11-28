@@ -82,10 +82,22 @@ impl HyprlandWindows {
     }
 
     pub fn monitor(&self, name: &str) -> Option<MonitorInfo> {
+        self.output(name).map(|output| output.monitor)
+    }
+
+    pub(crate) fn output(&self, name: &str) -> Option<OutputStatus> {
         self.snapshot
             .monitors
             .iter()
             .find_map(|(output, info)| (output == name).then_some(*info))
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.snapshot.enabled
+    }
+
+    pub(crate) fn idle_inhibited(&self) -> bool {
+        self.snapshot.idle_inhibited
     }
 
     pub(crate) fn known_windows(&self) -> &[WindowInfo] {
@@ -154,7 +166,9 @@ fn watch(
                 if refresh_layout {
                     layout = Layout::query()?;
                 }
-                Ok(layout.snapshot(query("clients")?))
+                let mut snapshot = layout.snapshot(query("clients")?);
+                snapshot.enabled = last.enabled;
+                Ok(snapshot)
             })();
             if refresh_layout {
                 refresh = result
@@ -205,7 +219,12 @@ fn watch(
         match reader.read_until(b'\n', &mut line) {
             Ok(0) => return Err(IpcError::Closed),
             Ok(_) => {
-                if affects_windows(&line) {
+                if line == b"custom>>yuki-toggle\n" {
+                    last.enabled = !last.enabled;
+                    if !publish(Ok(last.clone())) {
+                        return Ok(());
+                    }
+                } else if affects_windows(&line) {
                     refresh.get_or_insert_with(|| Instant::now() + DEBOUNCE);
                 }
                 line.clear();
@@ -291,8 +310,17 @@ fn query<T: DeserializeOwned>(name: &'static str) -> Result<T, IpcError> {
 
 #[derive(Clone, PartialEq)]
 struct Snapshot {
-    monitors: Vec<(String, MonitorInfo)>,
+    monitors: Vec<(String, OutputStatus)>,
     windows: Vec<WindowInfo>,
+    idle_inhibited: bool,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct OutputStatus {
+    pub monitor: MonitorInfo,
+    pub bottom_reserved: f32,
+    pub fullscreen_focused: bool,
 }
 
 struct Layout {
@@ -310,6 +338,7 @@ impl Layout {
 
     fn snapshot(&self, clients: Vec<Client>) -> Snapshot {
         let mut windows = Vec::new();
+        let mut idle_inhibited = false;
         for client in clients {
             let Ok(id) = u64::from_str_radix(client.address.trim_start_matches("0x"), 16) else {
                 continue;
@@ -356,8 +385,30 @@ impl Layout {
                 class: client.class,
             };
             let focus = u32::try_from(client.focus_history_id).unwrap_or(u32::MAX);
+            idle_inhibited |= visible && client.inhibiting_idle;
             windows.push((Reverse(focus), window));
         }
+        let monitors = self
+            .monitors
+            .iter()
+            .map(|monitor| {
+                let fullscreen_focused = windows
+                    .iter()
+                    .filter(|(focus, window)| {
+                        focus.0 != u32::MAX && window.visible && window.monitor == monitor.id
+                    })
+                    .min_by_key(|(focus, _)| focus.0)
+                    .is_some_and(|(_, window)| window.fullscreen);
+                (
+                    monitor.name.clone(),
+                    OutputStatus {
+                        monitor: monitor.info(),
+                        bottom_reserved: monitor.reserved[3].max(0.0),
+                        fullscreen_focused,
+                    },
+                )
+            })
+            .collect();
         windows.sort_unstable_by_key(|(focus, window)| (window.floating, *focus, window.id));
         let windows = windows
             .into_iter()
@@ -368,12 +419,10 @@ impl Layout {
             })
             .collect();
         Snapshot {
-            monitors: self
-                .monitors
-                .iter()
-                .map(|monitor| (monitor.name.clone(), monitor.info()))
-                .collect(),
+            monitors,
             windows,
+            idle_inhibited,
+            enabled: true,
         }
     }
 }
@@ -391,6 +440,8 @@ struct Monitor {
     transform: u8,
     active_workspace: WorkspaceRef,
     special_workspace: WorkspaceRef,
+    #[serde(default)]
+    reserved: [f32; 4],
 }
 
 impl Monitor {
@@ -440,6 +491,8 @@ struct Client {
     mapped: bool,
     hidden: bool,
     visible: Option<bool>,
+    #[serde(default)]
+    inhibiting_idle: bool,
     #[serde(rename = "focusHistoryID")]
     focus_history_id: i32,
 }
@@ -504,8 +557,8 @@ mod tests {
                 .find(|window| window.id == id)
                 .unwrap()
         };
-        assert_eq!(snapshot.monitors[1].1.rect.width, 720.0);
-        assert_eq!(snapshot.monitors[1].1.rect.height, 1280.0);
+        assert_eq!(snapshot.monitors[1].1.monitor.rect.width, 720.0);
+        assert_eq!(snapshot.monitors[1].1.monitor.rect.height, 1280.0);
         assert_eq!(window(3).monitor, 2);
         assert_eq!(window(3).workspace, "special:notes");
         assert!(window(1).visible && window(2).visible && window(3).visible);

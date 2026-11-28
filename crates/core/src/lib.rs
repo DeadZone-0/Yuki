@@ -78,6 +78,7 @@ pub struct World {
     motion: Vec<Motion>,
     heightfields: Vec<Heightfield>,
     ground: Heightfield,
+    ground_inset: f32,
     clumps: Vec<Clump>,
     pending_clumps: Vec<(f64, Clump)>,
     slope: f32,
@@ -139,6 +140,7 @@ impl World {
             motion,
             heightfields: Vec::new(),
             ground: Heightfield::ground(size, max_depth),
+            ground_inset: 0.0,
             clumps: Vec::new(),
             pending_clumps: Vec::new(),
             slope: angle.to_radians().tan(),
@@ -162,6 +164,24 @@ impl World {
 
     pub fn ground(&self) -> &Heightfield {
         &self.ground
+    }
+
+    pub fn set_ground_inset(&mut self, inset: f32) {
+        let inset = if inset.is_finite() {
+            inset.max(0.0)
+        } else {
+            0.0
+        };
+        if self.ground_inset != inset {
+            self.ground_inset = inset;
+            self.ground.resize_ground(self.size, inset);
+        }
+    }
+
+    pub fn set_occluders(&mut self, surfaces: &[Surface]) {
+        for field in &mut self.heightfields {
+            field.set_occluders(surfaces);
+        }
     }
 
     pub fn clumps(&self) -> &[Clump] {
@@ -246,7 +266,7 @@ impl World {
             scale_position(&mut clump.pos);
             scale_position(&mut clump.previous_pos);
         }
-        self.ground.resize_ground(size);
+        self.ground.resize_ground(size, self.ground_inset);
         self.size = size;
     }
 
@@ -264,6 +284,7 @@ impl World {
         );
         let time = self.time as f32;
         let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+        let ground_y = self.ground.surface().rect.y;
 
         for (flake, motion) in self.flakes.iter_mut().zip(&mut self.motion) {
             motion.previous_pos = flake.pos;
@@ -293,7 +314,7 @@ impl World {
                 end,
                 mass,
             );
-            let at_bottom = end[1] >= height && (0.0..width).contains(&end[0]);
+            let at_bottom = end[1] >= ground_y && (0.0..width).contains(&end[0]);
             if !landed && at_bottom {
                 self.ground.deposit((end[0] / COLUMN_WIDTH) as usize, mass);
             }
@@ -342,8 +363,8 @@ impl World {
                 ];
                 let spread = clump.impact(point);
                 field.spread_impact(column, clump.mass, spread);
-            } else if end[1] >= height && (0.0..width).contains(&end[0]) {
-                let spread = clump.impact([end[0], height]);
+            } else if end[1] >= ground_y && (0.0..width).contains(&end[0]) {
+                let spread = clump.impact([end[0], ground_y]);
                 ground.spread_impact((end[0] / COLUMN_WIDTH) as usize, clump.mass, spread);
             } else {
                 return clump.pos[1] - radius < height
@@ -725,6 +746,21 @@ mod tests {
         world.resize((200, 110));
         assert_eq!(world.ground().total_mass(), expected);
         assert_eq!(world.ground().surface().rect.y, 110.0);
+    }
+
+    #[test]
+    fn a_reserved_bottom_edge_raises_the_same_ground_pile() {
+        let mut world = world((160, 100), 1);
+        world.set_ground_inset(25.0);
+        let flake = &mut world.flakes[0];
+        flake.pos = [60.0, 75.0 - flake.size * 0.5];
+        let expected = flake_mass(flake.size);
+        world.step(DT);
+        assert_eq!(world.ground().surface().rect.y, 75.0);
+        assert_eq!(world.ground().total_mass(), expected);
+        world.set_ground_inset(0.0);
+        assert_eq!(world.ground().surface().rect.y, 100.0);
+        assert_eq!(world.ground().total_mass(), expected);
     }
 
     #[test]

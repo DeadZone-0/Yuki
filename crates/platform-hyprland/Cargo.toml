@@ -13,6 +13,7 @@ smithay-client-toolkit = { version = "0.21", default-features = false, features 
 thiserror = "2"
 tracing = "0.1"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen", "rwh_06"] }
+wayland-protocols-hyprland = { version = "1.2", features = ["client"] }
 wgpu = { workspace = true, features = ["vulkan", "gles"] }
 yuki-platform = { path = "../platform" }
 yuki-render = { path = "../render" }

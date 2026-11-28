@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod pause;
 mod windows;
 
 use std::ptr::NonNull;
@@ -75,7 +76,13 @@ pub enum Error {
 }
 
 pub trait FrameSource {
-    fn set_windows(&mut self, windows: &[WindowInfo], monitor: Option<MonitorInfo>);
+    fn set_windows(
+        &mut self,
+        windows: &[WindowInfo],
+        monitor: Option<MonitorInfo>,
+        ground_inset: f32,
+    );
+    fn paused(&mut self);
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_>;
 }
 
@@ -122,6 +129,8 @@ pub fn run(
         animate,
         new_snow: Box::new(new_snow),
         overlays: Vec::new(),
+        locked: false,
+        idle_inhibited: pause::subscribe(&globals, &qh),
         windows,
         backend: connection.backend(),
         qh,
@@ -150,6 +159,8 @@ struct WaylandHost {
     animate: bool,
     new_snow: Box<dyn Fn(MonitorId) -> Box<dyn FrameSource>>,
     overlays: Vec<Overlay>,
+    locked: bool,
+    idle_inhibited: bool,
     windows: HyprlandWindows,
     backend: Backend,
     qh: QueueHandle<Self>,
@@ -158,21 +169,26 @@ struct WaylandHost {
 }
 
 struct Overlay {
-    target: FlakeRenderer,
     snow: Box<dyn FrameSource>,
-    layer: LayerSurface,
+    layer: Option<LayerOverlay>,
     output: WlOutput,
-    viewport: Option<(WpFractionalScaleV1, WpViewport)>,
     output_size: (u32, u32),
-    configured_size: Option<(u32, u32)>,
     integer_scale: u32,
+    window_revision: Option<u64>,
+    fullscreen_focused: bool,
+}
+
+struct LayerOverlay {
+    target: FlakeRenderer,
+    surface: LayerSurface,
+    viewport: Option<(WpFractionalScaleV1, WpViewport)>,
+    configured_size: Option<(u32, u32)>,
     fractional_scale: Option<u32>,
     last_frame: Option<((u32, u32), u32)>,
     frame_pending: bool,
-    window_revision: Option<u64>,
 }
 
-impl Drop for Overlay {
+impl Drop for LayerOverlay {
     fn drop(&mut self) {
         if let Some((fractional_scale, viewport)) = &self.viewport {
             fractional_scale.destroy();
@@ -217,13 +233,36 @@ impl OverlayHost for WaylandHost {
             })
             .ok_or(Error::Output(monitor.id))?;
 
+        Ok(Overlay {
+            snow: (self.new_snow)(monitor.id),
+            layer: None,
+            output,
+            output_size: (monitor.rect.width as u32, monitor.rect.height as u32),
+            integer_scale: monitor.scale as u32,
+            window_revision: None,
+            fullscreen_focused: false,
+        })
+    }
+}
+
+impl WaylandHost {
+    fn overlay_for_surface(&mut self, surface: &WlSurface) -> Option<&mut Overlay> {
+        self.overlays.iter_mut().find(|overlay| {
+            overlay
+                .layer
+                .as_ref()
+                .is_some_and(|layer| layer.surface.wl_surface() == surface)
+        })
+    }
+
+    fn create_layer(&mut self, output: &WlOutput) -> Result<LayerOverlay, Error> {
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
             Layer::Overlay,
             Some("yuki"),
-            Some(&output),
+            Some(output),
         );
         layer.set_anchor(Anchor::all());
         layer.set_size(0, 0);
@@ -257,19 +296,14 @@ impl OverlayHost for WaylandHost {
             });
 
         layer.commit();
-        Ok(Overlay {
+        Ok(LayerOverlay {
             target,
-            snow: (self.new_snow)(monitor.id),
-            layer,
-            output,
+            surface: layer,
             viewport,
-            output_size: (monitor.rect.width as u32, monitor.rect.height as u32),
             configured_size: None,
-            integer_scale: monitor.scale as u32,
             fractional_scale: None,
             last_frame: None,
             frame_pending: false,
-            window_revision: None,
         })
     }
 }
@@ -291,48 +325,76 @@ impl WaylandHost {
                 tracing::warn!(%error, "could not refresh Hyprland windows");
             }
         }
-        // Let every output park its old piles before another output can draw them.
+        // Let every output park its piles before any output draws.
         for overlay in &mut self.overlays {
             if overlay.window_revision != Some(self.windows.revision) {
-                let monitor = self
+                let status = self
                     .outputs
                     .info(&overlay.output)
-                    .and_then(|info| self.windows.monitor(info.name.as_deref()?));
-                overlay
-                    .snow
-                    .set_windows(self.windows.known_windows(), monitor);
+                    .and_then(|info| self.windows.output(info.name.as_deref()?));
+                overlay.fullscreen_focused = status.is_some_and(|status| status.fullscreen_focused);
+                overlay.snow.set_windows(
+                    self.windows.known_windows(),
+                    status.map(|status| status.monitor),
+                    status.map_or(0.0, |status| status.bottom_reserved),
+                );
                 overlay.window_revision = Some(self.windows.revision);
             }
         }
-        if let Some(gpu) = &self.gpu {
-            for overlay in &mut self.overlays {
-                if let Err(error) = overlay.draw(gpu, &self.qh, self.animate) {
-                    self.fail(error.into());
-                    break;
+        let paused = self.locked
+            || !self.windows.enabled()
+            || self.idle_inhibited
+            || self.windows.idle_inhibited();
+        for index in 0..self.overlays.len() {
+            let overlay = &mut self.overlays[index];
+            if paused || overlay.fullscreen_focused || !self.animate {
+                if overlay.layer.take().is_some() {
+                    overlay.snow.paused();
+                    tracing::debug!(output = ?overlay.output.id(), "paused snow");
                 }
+                continue;
+            }
+            if overlay.layer.is_none() {
+                let output = overlay.output.clone();
+                match self.create_layer(&output) {
+                    Ok(layer) => self.overlays[index].layer = Some(layer),
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                }
+            }
+            let overlay = &mut self.overlays[index];
+            if let Err(error) = overlay.layer.as_mut().unwrap().draw(
+                self.gpu.as_ref().unwrap(),
+                &self.qh,
+                overlay.integer_scale,
+                &mut *overlay.snow,
+            ) {
+                self.fail(error.into());
+                return;
             }
         }
     }
 }
 
-impl Overlay {
+impl LayerOverlay {
     fn draw(
         &mut self,
         gpu: &Gpu,
         qh: &QueueHandle<WaylandHost>,
-        animate: bool,
+        integer_scale: u32,
+        snow: &mut dyn FrameSource,
     ) -> Result<(), yuki_render::Error> {
         let Some(size) = self.configured_size else {
             return Ok(());
         };
-        let scale = self
-            .fractional_scale
-            .unwrap_or(self.integer_scale * SCALE_UNIT);
-        if self.frame_pending || (!animate && self.last_frame == Some((size, scale))) {
+        let scale = self.fractional_scale.unwrap_or(integer_scale * SCALE_UNIT);
+        if self.frame_pending {
             return Ok(());
         }
 
-        let surface = self.layer.wl_surface();
+        let surface = self.surface.wl_surface();
         let (width, height) = size;
         let buffer = (scaled_size(width, scale), scaled_size(height, scale));
         let request_frame = || {
@@ -342,23 +404,21 @@ impl Overlay {
             &mut self.target,
             buffer,
             size,
-            || self.snow.frame(size),
+            || snow.frame(size),
             || {
                 if self.last_frame != Some((size, scale)) {
                     if let Some((_, viewport)) = &self.viewport {
                         viewport.set_destination(width as i32, height as i32);
                     } else {
-                        surface.set_buffer_scale(self.integer_scale as i32);
+                        surface.set_buffer_scale(integer_scale as i32);
                     }
                 }
-                if animate {
-                    request_frame();
-                }
+                request_frame();
             },
         )?;
         if presented {
             self.last_frame = Some((size, scale));
-            self.frame_pending = animate;
+            self.frame_pending = true;
         } else if self.last_frame.is_some() {
             request_frame();
             surface.commit();
@@ -432,7 +492,12 @@ impl OutputHandler for WaylandHost {
 
 impl LayerShellHandler for WaylandHost {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        self.overlays.retain(|overlay| overlay.layer != *layer);
+        self.overlays.retain(|overlay| {
+            overlay
+                .layer
+                .as_ref()
+                .is_none_or(|active| active.surface != *layer)
+        });
     }
 
     fn configure(
@@ -443,10 +508,10 @@ impl LayerShellHandler for WaylandHost {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        if let Some(overlay) = self.overlays.iter_mut().find(|o| o.layer == *layer) {
+        if let Some(overlay) = self.overlay_for_surface(layer.wl_surface()) {
             let (width, height) = configure.new_size;
             let (fallback_width, fallback_height) = overlay.output_size;
-            overlay.configured_size = Some((
+            overlay.layer.as_mut().unwrap().configured_size = Some((
                 if width == 0 { fallback_width } else { width },
                 if height == 0 { fallback_height } else { height },
             ));
@@ -462,22 +527,14 @@ impl CompositorHandler for WaylandHost {
         surface: &WlSurface,
         factor: i32,
     ) {
-        if let Some(overlay) = self
-            .overlays
-            .iter_mut()
-            .find(|o| o.layer.wl_surface() == surface)
-        {
+        if let Some(overlay) = self.overlay_for_surface(surface) {
             overlay.integer_scale = factor.max(1) as u32;
         }
     }
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, _: u32) {
-        if let Some(overlay) = self
-            .overlays
-            .iter_mut()
-            .find(|o| o.layer.wl_surface() == surface)
-        {
-            overlay.frame_pending = false;
+        if let Some(overlay) = self.overlay_for_surface(surface) {
+            overlay.layer.as_mut().unwrap().frame_pending = false;
         }
     }
 
@@ -518,12 +575,9 @@ impl Dispatch<WpFractionalScaleV1, WlSurface> for WaylandHost {
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
             && scale > 0
-            && let Some(overlay) = state
-                .overlays
-                .iter_mut()
-                .find(|o| o.layer.wl_surface() == surface)
+            && let Some(overlay) = state.overlay_for_surface(surface)
         {
-            overlay.fractional_scale = Some(scale);
+            overlay.layer.as_mut().unwrap().fractional_scale = Some(scale);
         }
     }
 }

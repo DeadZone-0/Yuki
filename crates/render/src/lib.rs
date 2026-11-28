@@ -47,6 +47,7 @@ pub struct PileInstance {
     pub samples: [u32; 2],
     pub seed: u32,
     pub sparkle_time: f32,
+    pub clip_x: [f32; 2],
 }
 
 pub struct Frame<'a> {
@@ -240,7 +241,7 @@ impl Gpu {
             0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32, 4 => Float32
         ];
         let pile_attributes = wgpu::vertex_attr_array![
-            0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Uint32x2, 4 => Uint32, 5 => Float32
+            0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Uint32x2, 4 => Uint32, 5 => Float32, 6 => Float32x2
         ];
         let pipeline = create_pipeline(
             &layout,
