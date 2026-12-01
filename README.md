@@ -1,10 +1,17 @@
 # yuki
 
-- [x] Scaffold the Rust workspace and Linux CI.
-- [x] Implement seeded snow physics and accumulation on window edges at 120 Hz.
-- [x] Render flakes and snow piles with wgpu at display refresh.
-- [x] Build the Hyprland Wayland backend with click-through, focus-free overlays.
-- [ ] Support multiple monitors, per-monitor HiDPI scaling, and low idle usage.
-- [ ] Add CLI and TOML configuration, pause controls, and `--debug` visuals.
-- [ ] Add KDE Plasma support on Wayland and X11.
-- [ ] Add macOS support.
+## Install
+
+Requires Hyprland on Linux.
+
+```sh
+curl -fL https://raw.githubusercontent.com/DeadZone-0/Yuki/main/install.sh -o install.sh && sh install.sh
+```
+
+Kde plasma support and macos support coming soon
+
+## Run
+
+Open **yuki** from your app launcher or run `yuki` in a new terminal.
+
+yuki checks for updates in the background when it starts, at most once a day. Run `yuki update` to check now.
