@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod mouse;
 mod pause;
 mod windows;
 
@@ -75,6 +76,12 @@ pub enum Error {
     Ipc(#[from] IpcError),
 }
 
+#[derive(Clone, Copy)]
+pub enum SnowballAction {
+    Use,
+    Drop,
+}
+
 pub trait FrameSource {
     fn set_windows(
         &mut self,
@@ -83,12 +90,17 @@ pub trait FrameSource {
         ground_inset: f32,
     );
     fn paused(&mut self);
+    fn snowball(&mut self, action: SnowballAction, pos: [f32; 2]);
+    fn is_holding_snowball(&self) -> bool;
+    fn take_held_snowball(&mut self) -> Option<(f32, u64)>;
+    fn carry_snowball(&mut self, pos: [f32; 2], incoming: Option<(f32, u64)>);
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_>;
 }
 
 pub fn run(
     flake_count: u32,
     animate: bool,
+    mouse_snowballs: bool,
     new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
 ) -> Result<(), Error> {
     let connection = Connection::connect_to_env()?;
@@ -141,6 +153,7 @@ pub fn run(
     WaylandSource::new(connection.clone(), queue)
         .insert(event_loop.handle())
         .map_err(|err| err.error)?;
+    let _mouse = (animate && mouse_snowballs).then(mouse::MouseBindings::install);
     event_loop.run(None, &mut host, WaylandHost::draw)?;
     host.overlays.clear();
     connection.flush()?;
@@ -246,6 +259,34 @@ impl OverlayHost for WaylandHost {
 }
 
 impl WaylandHost {
+    fn overlay_at(&self, [x, y]: [f64; 2]) -> Option<(usize, [f32; 2])> {
+        self.overlays
+            .iter()
+            .enumerate()
+            .find_map(|(index, overlay)| {
+                if overlay.fullscreen_focused {
+                    return None;
+                }
+                let info = self.outputs.info(&overlay.output)?;
+                let rect = self.windows.monitor(info.name.as_deref()?)?.rect;
+                let (x, y) = (x - rect.x, y - rect.y);
+                ((0.0..rect.width).contains(&x) && (0.0..rect.height).contains(&y))
+                    .then_some((index, [x as f32, y as f32]))
+            })
+    }
+
+    fn carry_snowball(&mut self, index: usize, pos: [f32; 2]) {
+        let incoming = if self.overlays[index].snow.is_holding_snowball() {
+            None
+        } else {
+            self.overlays
+                .iter_mut()
+                .filter(|overlay| !overlay.fullscreen_focused)
+                .find_map(|overlay| overlay.snow.take_held_snowball())
+        };
+        self.overlays[index].snow.carry_snowball(pos, incoming);
+    }
+
     fn overlay_for_surface(&mut self, surface: &WlSurface) -> Option<&mut Overlay> {
         self.overlays.iter_mut().find(|overlay| {
             overlay
@@ -345,6 +386,19 @@ impl WaylandHost {
             || !self.windows.enabled()
             || self.idle_inhibited
             || self.windows.idle_inhibited();
+        let cursor = self.windows.take_cursor();
+        let actions = self.windows.take_snowball_actions();
+        if !paused && self.animate {
+            if let Some((index, pos)) = cursor.and_then(|pos| self.overlay_at(pos)) {
+                self.carry_snowball(index, pos);
+            }
+            for (action, pos) in actions {
+                if let Some((index, pos)) = self.overlay_at(pos) {
+                    self.carry_snowball(index, pos);
+                    self.overlays[index].snow.snowball(action, pos);
+                }
+            }
+        }
         for index in 0..self.overlays.len() {
             let overlay = &mut self.overlays[index];
             if paused || overlay.fullscreen_focused || !self.animate {
@@ -375,6 +429,13 @@ impl WaylandHost {
                 return;
             }
         }
+        self.windows.track_cursor(
+            !paused
+                && self.animate
+                && self.overlays.iter().any(|overlay| {
+                    !overlay.fullscreen_focused && overlay.snow.is_holding_snowball()
+                }),
+        );
     }
 }
 

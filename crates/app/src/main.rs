@@ -9,9 +9,12 @@ mod snow;
 
 #[derive(Parser)]
 #[command(version, about = "A desktop snow overlay")]
+#[command(
+    after_help = "Super+Shift+left click scoops snow or throws a held ball. Flick to throw farther. Super+Shift+right click drops it."
+)]
 struct Args {
     /// Number of snowflakes per output.
-    #[arg(long, default_value_t = 800, value_parser = clap::value_parser!(u32).range(0..=100_000))]
+    #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u32).range(0..=100_000))]
     flakes: u32,
 
     /// Log the frame rate.
@@ -29,6 +32,10 @@ struct Args {
     /// Turn off pile sparkles.
     #[arg(long)]
     no_sparkles: bool,
+
+    /// Disable the snowball mouse shortcuts.
+    #[arg(long)]
+    no_mouse: bool,
 
     /// Snow-line offset in logical pixels. Positive values move it down.
     #[arg(long, default_value_t = -2.0, allow_negative_numbers = true)]
@@ -60,6 +67,7 @@ fn main() -> anyhow::Result<()> {
     yuki_platform_hyprland::run(
         args.flakes,
         args.flakes != 0 || args.debug,
+        !args.no_mouse,
         move |monitor| {
             Box::new(snow::Snow::new(
                 monitor,

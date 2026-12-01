@@ -25,6 +25,28 @@ pub struct Clump {
 }
 
 impl Clump {
+    pub(crate) fn burst(
+        pos: [f32; 2],
+        velocity: [f32; 2],
+        mass: Mass,
+    ) -> impl Iterator<Item = Self> {
+        let count = mass.min(20);
+        (0..count).map(move |i| {
+            let angle = i as f32 * 2.399_963_1;
+            let (sin, cos) = angle.sin_cos();
+            let speed = 28.0 + 9.0 * (i % 6) as f32;
+            let portion = mass / count + Mass::from(i < mass % count);
+            let mut grain = Self::detach(
+                [pos[0] + 3.0 * cos, pos[1] - 4.0 - 3.0 * sin.abs()],
+                1.8 + 0.35 * (i % 6) as f32,
+                velocity[0] * 0.22 + speed * cos,
+                portion,
+            );
+            grain.velocity[1] = -12.0 - speed * sin.abs();
+            grain
+        })
+    }
+
     pub(crate) fn shed_layer(
         corner: [f32; 2],
         settled_top: f32,

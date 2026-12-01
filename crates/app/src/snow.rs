@@ -1,10 +1,10 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
 
 use yuki_core::{
-    COLUMN_WIDTH, Config, Heightfield, PileConfig, Rect, STEPS_PER_SECOND, Surface, World,
+    BallPart, COLUMN_WIDTH, Config, Heightfield, PileConfig, Rect, STEPS_PER_SECOND, Surface, World,
 };
 use yuki_platform::{MonitorId, MonitorInfo, WindowId, WindowInfo};
-use yuki_platform_hyprland::FrameSource;
+use yuki_platform_hyprland::{FrameSource, SnowballAction};
 use yuki_render::{FlakeInstance, Frame, PileInstance};
 
 use crate::{Args, config::WindowRules};
@@ -26,6 +26,8 @@ pub struct Snow {
     parked: ParkedPiles,
     snow_line_offset: f32,
     instances: Vec<FlakeInstance>,
+    snowball_actions: Vec<(SnowballAction, [f32; 2])>,
+    incoming_ball: Option<((f32, u64), [f32; 2])>,
     piles: Vec<PileInstance>,
     profile: Vec<f32>,
     sparkle_start: Option<Instant>,
@@ -57,6 +59,8 @@ impl Snow {
             parked,
             snow_line_offset: args.snow_line_offset,
             instances: Vec::with_capacity(args.flakes as usize),
+            snowball_actions: Vec::new(),
+            incoming_ball: None,
             piles: Vec::new(),
             profile: Vec::new(),
             sparkle_start: (!args.no_sparkles).then(Instant::now),
@@ -122,8 +126,36 @@ impl FrameSource for Snow {
 
     fn paused(&mut self) {
         self.last_frame = None;
+        self.snowball_actions.clear();
         if let Some((_, frames)) = &mut self.fps {
             *frames = 0;
+        }
+    }
+
+    fn snowball(&mut self, action: SnowballAction, pos: [f32; 2]) {
+        self.snowball_actions.push((action, pos));
+    }
+
+    fn is_holding_snowball(&self) -> bool {
+        self.incoming_ball.is_some()
+            || self
+                .world
+                .as_ref()
+                .is_some_and(|world| world.snowballs().is_holding())
+    }
+
+    fn take_held_snowball(&mut self) -> Option<(f32, u64)> {
+        self.incoming_ball
+            .take()
+            .map(|(body, _)| body)
+            .or_else(|| self.world.as_mut()?.snowballs_mut().take_held())
+    }
+
+    fn carry_snowball(&mut self, pos: [f32; 2], incoming: Option<(f32, u64)>) {
+        if let Some(world) = &mut self.world {
+            world.snowballs_mut().carry(pos, incoming);
+        } else if let Some(body) = incoming.or(self.incoming_ball.map(|(body, _)| body)) {
+            self.incoming_ball = Some((body, pos));
         }
     }
 
@@ -156,6 +188,15 @@ impl FrameSource for Snow {
             world.set_occluders(&self.occluders);
             self.surfaces_changed = false;
         }
+        if let Some((body, pos)) = self.incoming_ball.take() {
+            world.snowballs_mut().carry(pos, Some(body));
+        }
+        for (action, pos) in self.snowball_actions.drain(..) {
+            match action {
+                SnowballAction::Use => world.use_snowball(pos),
+                SnowballAction::Drop => world.drop_snowball(pos),
+            }
+        }
 
         // After an output wakes up, resume without replaying the missed frames.
         self.remainder += elapsed.min(0.1);
@@ -174,6 +215,7 @@ impl FrameSource for Snow {
                     opacity: flake.opacity,
                     depth: flake.depth,
                     aspect: 1.0,
+                    style: 0,
                 },
             ));
         self.instances
@@ -183,7 +225,24 @@ impl FrameSource for Snow {
                 opacity: grain.opacity(),
                 depth: 1.0,
                 aspect: grain.aspect,
+                style: 1,
             }));
+        world
+            .snowballs()
+            .draw(world.ground(), t, |pos, radius, part| {
+                self.instances.push(FlakeInstance {
+                    pos,
+                    size: radius * 2.0,
+                    opacity: 1.0,
+                    depth: 1.0,
+                    aspect: 1.0,
+                    style: match part {
+                        BallPart::Plain => 2,
+                        BallPart::Buttons => 3,
+                        BallPart::Face => 4,
+                    },
+                });
+            });
         self.piles.clear();
         self.profile.clear();
         let sparkle_time = self

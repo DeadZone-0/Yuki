@@ -1,18 +1,24 @@
 use std::{
     cmp::Reverse,
     env,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, de::DeserializeOwned};
 use yuki_platform::{MonitorInfo, Rect, WindowEvent, WindowInfo, WindowProvider};
+
+use crate::SnowballAction;
 
 const DEBOUNCE: Duration = Duration::from_millis(45);
 const GEOMETRY_INTERVAL: Duration = Duration::from_millis(300);
@@ -39,7 +45,10 @@ pub enum IpcError {
 pub struct HyprlandWindows {
     socket: UnixStream,
     snapshot: Snapshot,
-    updates: Receiver<Result<Snapshot, IpcError>>,
+    updates: Receiver<Result<Update, IpcError>>,
+    snowball_actions: Vec<(SnowballAction, [f64; 2])>,
+    track_cursor: Arc<AtomicBool>,
+    cursor: Option<[f64; 2]>,
     pub(crate) revision: u64,
 }
 
@@ -51,12 +60,14 @@ impl HyprlandWindows {
             .join(env("HYPRLAND_INSTANCE_SIGNATURE")?)
             .join(".socket2.sock");
         // Subscribe first so events during the initial queries are still handled.
-        let socket = UnixStream::connect(path).map_err(IpcError::Socket)?;
+        let socket = UnixStream::connect(&path).map_err(IpcError::Socket)?;
         let stream = socket.try_clone().map_err(IpcError::Socket)?;
         let layout = Layout::query()?;
         let snapshot = layout.snapshot(query("clients")?);
         let initial = snapshot.clone();
         let (sender, updates) = mpsc::channel();
+        let track_cursor = Arc::new(AtomicBool::new(false));
+        let tracking = track_cursor.clone();
         thread::Builder::new()
             .name("yuki-hyprland-ipc".into())
             .spawn(move || {
@@ -68,7 +79,14 @@ impl HyprlandWindows {
                         false
                     }
                 };
-                if let Err(error) = watch(stream, layout, initial, &publish) {
+                if let Err(error) = watch(
+                    stream,
+                    &path.with_file_name(".socket.sock"),
+                    layout,
+                    initial,
+                    &tracking,
+                    &publish,
+                ) {
                     publish(Err(error));
                 }
             })
@@ -77,6 +95,9 @@ impl HyprlandWindows {
             socket,
             snapshot,
             updates,
+            snowball_actions: Vec::new(),
+            track_cursor,
+            cursor: None,
             revision: 0,
         })
     }
@@ -103,6 +124,18 @@ impl HyprlandWindows {
     pub(crate) fn known_windows(&self) -> &[WindowInfo] {
         &self.snapshot.windows
     }
+
+    pub(crate) fn take_snowball_actions(&mut self) -> Vec<(SnowballAction, [f64; 2])> {
+        std::mem::take(&mut self.snowball_actions)
+    }
+
+    pub(crate) fn take_cursor(&mut self) -> Option<[f64; 2]> {
+        self.cursor.take()
+    }
+
+    pub(crate) fn track_cursor(&self, held: bool) {
+        self.track_cursor.store(held, Ordering::Relaxed);
+    }
 }
 
 impl Drop for HyprlandWindows {
@@ -122,7 +155,9 @@ impl WindowProvider for HyprlandWindows {
         let mut events = Vec::new();
         for update in self.updates.try_iter() {
             match update {
-                Ok(snapshot) => {
+                Ok(Update::Snowball(action, pos)) => self.snowball_actions.push((action, pos)),
+                Ok(Update::Cursor(pos)) => self.cursor = Some(pos),
+                Ok(Update::Windows(snapshot)) => {
                     let previous = std::mem::replace(&mut self.snapshot, snapshot);
                     self.revision += 1;
                     for window in &self.snapshot.windows {
@@ -149,15 +184,19 @@ impl WindowProvider for HyprlandWindows {
 
 fn watch(
     stream: UnixStream,
+    command_socket: &Path,
     mut layout: Layout,
     mut last: Snapshot,
-    publish: &impl Fn(Result<Snapshot, IpcError>) -> bool,
+    tracking: &AtomicBool,
+    publish: &impl Fn(Result<Update, IpcError>) -> bool,
 ) -> Result<(), IpcError> {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     let mut refresh = None;
     let mut moving_until = Instant::now();
     let mut geometry = geometry_deadline(&last, moving_until);
+    let mut cursor_poll = None;
+    let mut last_cursor = None;
     loop {
         let now = Instant::now();
         let refresh_layout = refresh.is_some_and(|due| now >= due);
@@ -193,7 +232,7 @@ fn watch(
                         moving_until = Instant::now() + GEOMETRY_INTERVAL;
                     }
                     last = next;
-                    if !publish(Ok(last.clone())) {
+                    if !publish(Ok(Update::Windows(last.clone()))) {
                         return Ok(());
                     }
                 }
@@ -207,7 +246,21 @@ fn watch(
             geometry = geometry_deadline(&last, moving_until);
         }
 
-        let deadline = refresh.into_iter().chain(geometry).min();
+        if cursor_poll.is_some_and(|due| now >= due) {
+            let interval = if last.enabled && tracking.load(Ordering::Relaxed) {
+                if let Ok(pos) = cursor_position(command_socket)
+                    && last_cursor.replace(pos) != Some(pos)
+                    && !publish(Ok(Update::Cursor(pos)))
+                {
+                    return Ok(());
+                }
+                Duration::from_millis(16)
+            } else {
+                GEOMETRY_INTERVAL
+            };
+            cursor_poll = Some(Instant::now() + interval);
+        }
+        let deadline = refresh.into_iter().chain(geometry).chain(cursor_poll).min();
         let wait = deadline.map(|due| {
             due.saturating_duration_since(Instant::now())
                 .max(Duration::from_micros(1))
@@ -221,7 +274,17 @@ fn watch(
             Ok(_) => {
                 if line == b"custom>>yuki-toggle\n" {
                     last.enabled = !last.enabled;
-                    if !publish(Ok(last.clone())) {
+                    if !publish(Ok(Update::Windows(last.clone()))) {
+                        return Ok(());
+                    }
+                } else if last.enabled
+                    && let Some(action) = snowball_action(&line)
+                {
+                    cursor_poll = Some(Instant::now() + Duration::from_millis(40));
+                    last_cursor = None;
+                    let update =
+                        cursor_position(command_socket).map(|pos| Update::Snowball(action, pos));
+                    if !publish(update) {
                         return Ok(());
                     }
                 } else if affects_windows(&line) {
@@ -237,6 +300,41 @@ fn watch(
             Err(err) => return Err(IpcError::Socket(err)),
         }
     }
+}
+
+fn snowball_action(line: &[u8]) -> Option<SnowballAction> {
+    match line {
+        b"custom>>yuki-snowball\n" => Some(SnowballAction::Use),
+        b"custom>>yuki-drop\n" => Some(SnowballAction::Drop),
+        _ => None,
+    }
+}
+
+enum Update {
+    Windows(Snapshot),
+    Snowball(SnowballAction, [f64; 2]),
+    Cursor([f64; 2]),
+}
+
+#[derive(Deserialize)]
+struct Cursor {
+    x: f64,
+    y: f64,
+}
+
+fn cursor_position(path: &Path) -> Result<[f64; 2], IpcError> {
+    let mut socket = UnixStream::connect(path).map_err(IpcError::Socket)?;
+    let timeout = Some(Duration::from_millis(100));
+    socket.set_read_timeout(timeout).map_err(IpcError::Socket)?;
+    socket
+        .set_write_timeout(timeout)
+        .map_err(IpcError::Socket)?;
+    socket.write_all(b"j/cursorpos").map_err(IpcError::Socket)?;
+    let mut data = Vec::new();
+    socket.read_to_end(&mut data).map_err(IpcError::Socket)?;
+    let Cursor { x, y } =
+        serde_json::from_slice(&data).map_err(|err| IpcError::Json("cursorpos", err))?;
+    Ok([x, y])
 }
 
 fn geometry_deadline(snapshot: &Snapshot, moving_until: Instant) -> Option<Instant> {
@@ -296,7 +394,7 @@ fn affects_windows(line: &[u8]) -> bool {
     )
 }
 
-fn query<T: DeserializeOwned>(name: &'static str) -> Result<T, IpcError> {
+pub(crate) fn query<T: DeserializeOwned>(name: &'static str) -> Result<T, IpcError> {
     let output = Command::new("hyprctl")
         .args([name, "-j"])
         .output()

@@ -46,6 +46,7 @@ pub struct Heightfield {
     pub(crate) surface: Surface,
     heights: Vec<f32>,
     mass: Vec<Mass>,
+    capacity: Vec<Mass>,
     max_depth: f32,
     max_height: f32,
     previous_x: f32,
@@ -65,6 +66,7 @@ impl Heightfield {
             surface,
             heights: Vec::new(),
             mass: Vec::new(),
+            capacity: Vec::new(),
             max_depth,
             max_height: 0.0,
             previous_x: surface.rect.x,
@@ -84,6 +86,7 @@ impl Heightfield {
     pub(crate) fn ground(size: (u32, u32), max_depth: f32) -> Self {
         let mut field = Self::new(Self::ground_surface(size), max_depth);
         field.ground = true;
+        field.update_capacity();
         field
     }
 
@@ -120,6 +123,7 @@ impl Heightfield {
         self.edge_sliding = [false; 2];
         self.mass.resize(count, 0);
         self.heights.resize(count, 0.0);
+        self.update_capacity();
         self.max_height = 0.0;
         for column in 0..count {
             self.write_mass(column, self.mass[column].min(self.capacity(column)));
@@ -308,6 +312,54 @@ impl Heightfield {
 
     pub fn visible_ranges(&self) -> &[Range<f32>] {
         &self.visible
+    }
+
+    pub(crate) fn snow_y(&self, x: f32) -> Option<f32> {
+        let local = x - self.surface.rect.x;
+        if !self.visible.iter().any(|range| range.contains(&local)) {
+            return None;
+        }
+        let column = (local / COLUMN_WIDTH) as usize;
+        let t = (local - column as f32 * COLUMN_WIDTH) / self.column_width(column);
+        let left = self.profile_height(column);
+        let right = self.profile_height(column + 1);
+        Some(self.surface.rect.y - (left + (right - left) * t))
+    }
+
+    pub(crate) fn scoop(&mut self, x: f32) -> Option<(f32, Mass)> {
+        let removed = self.remove_snow(x, mass(70.0), mass(12.0));
+        (removed > 0).then(|| {
+            (
+                (area(removed).sqrt() as f32 * 1.3).clamp(7.0, 11.0),
+                removed,
+            )
+        })
+    }
+
+    pub(crate) fn remove_snow(&mut self, x: f32, limit: Mass, minimum: Mass) -> Mass {
+        let local = x - self.surface.rect.x;
+        let first = ((local - 23.0) / COLUMN_WIDTH) as usize;
+        let last = (((local + 23.0) / COLUMN_WIDTH) as usize).min(self.mass.len() - 1);
+        let available = |field: &Self, column| {
+            let center = column as f32 * COLUMN_WIDTH + field.column_width(column) * 0.5;
+            if !field.visible.iter().any(|range| range.contains(&center)) {
+                return 0;
+            }
+            let weight = (1.0 - (center - local).abs() / 24.0).max(0.0);
+            field.mass[column].min(mass(f64::from(5.0 * weight * field.column_width(column))))
+        };
+        let total: Mass = (first..=last).map(|column| available(self, column)).sum();
+        if total == 0 || total < minimum {
+            return 0;
+        }
+        let fraction = (limit as f64 / total as f64).min(1.0);
+        let mut extracted = 0;
+        for column in first..=last {
+            let removed = (available(self, column) as f64 * fraction) as Mass;
+            self.write_mass(column, self.mass[column] - removed);
+            extracted += removed;
+        }
+        extracted
     }
 
     pub(crate) fn set_occluders(&mut self, surfaces: &[Surface]) {
@@ -618,7 +670,33 @@ impl Heightfield {
     }
 
     fn capacity(&self, column: usize) -> Mass {
-        mass(f64::from(self.max_depth) * f64::from(self.column_width(column)))
+        self.capacity[column]
+    }
+
+    fn update_capacity(&mut self) {
+        let width = self.surface.rect.width;
+        let seed = self.surface.id as u32;
+        self.capacity.clear();
+        for column in 0..self.mass.len() {
+            let span = self.column_width(column);
+            let x = column as f32 * COLUMN_WIDTH + span * 0.5;
+            let limit = if width < 100.0 {
+                1.0
+            } else {
+                let crest = 0.87
+                    + 0.10 * crate::noise::drift(x / 71.0, seed)
+                    + 0.03 * crate::noise::drift(x / 23.0, seed ^ 93);
+                let taper = if self.ground {
+                    1.0
+                } else {
+                    (x.min(width - x) / (width * 0.22).min(37.0)).clamp(0.0, 1.0)
+                };
+                let smooth = taper * taper * (3.0 - 2.0 * taper);
+                0.20 + (crest - 0.20) * smooth
+            };
+            self.capacity
+                .push(mass(f64::from(self.max_depth * limit) * f64::from(span)));
+        }
     }
 
     fn write_mass(&mut self, column: usize, mass: Mass) {
@@ -706,6 +784,20 @@ mod tests {
     }
 
     #[test]
+    fn scooping_removes_snow_from_the_exposed_side() {
+        let mut field = field(60.0, 40.0);
+        assert!(field.scoop(18.0).is_none());
+        for column in 0..30 {
+            field.write_mass(column, mass(10.0));
+        }
+        field.visible[0].end = 30.0;
+        let before = field.total_mass();
+        assert!(field.scoop(21.0).is_some());
+        assert!(field.total_mass() < before);
+        assert!(field.mass[15..].iter().all(|&column| column == mass(10.0)));
+    }
+
+    #[test]
     fn cohesion_holds_a_shallow_rim_until_an_avalanche_starts() {
         let mut field = field(200.0, 40.0);
         field.write_mass(0, mass(15.0));
@@ -739,8 +831,9 @@ mod tests {
     fn a_mature_ledge_forms_one_pile_with_sloped_edges() {
         let mut field = field(200.0, 40.0);
         for column in 0..field.heights.len() {
-            field.write_mass(column, mass(50.0));
+            field.write_mass(column, field.capacity(column));
         }
+        let before = field.total_mass();
         let mut grains = Vec::new();
         for _ in 0..180 {
             field.relax(0.75);
@@ -751,9 +844,14 @@ mod tests {
         assert!(profile[0] < profile[4] && profile[4] < profile[10]);
         assert!(profile[100] < profile[96] && profile[96] < profile[90]);
         assert!(profile[50] > 23.0);
+        assert!(
+            profile[35..65]
+                .iter()
+                .any(|height| (height - profile[50]).abs() > 0.5)
+        );
         assert_eq!(
             field.total_mass() + grains.iter().map(|grain| grain.mass).sum::<Mass>(),
-            mass(5000.0)
+            before
         );
     }
 

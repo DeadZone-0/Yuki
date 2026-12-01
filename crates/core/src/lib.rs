@@ -2,9 +2,11 @@
 
 mod clump;
 mod noise;
+mod snowball;
 mod surface;
 
 pub use clump::Clump;
+pub use snowball::{BallPart, Snowballs};
 pub use surface::{COLUMN_WIDTH, Heightfield, Rect, Surface};
 
 use rand::{Rng, SeedableRng, seq::SliceRandom};
@@ -39,7 +41,7 @@ impl Default for PileConfig {
     fn default() -> Self {
         Self {
             repose_angle: 37.0,
-            max_depth: 40.0,
+            max_depth: 23.0,
         }
     }
 }
@@ -81,6 +83,7 @@ pub struct World {
     ground_inset: f32,
     clumps: Vec<Clump>,
     pending_clumps: Vec<(f64, Clump)>,
+    snowballs: Snowballs,
     slope: f32,
     max_depth: f32,
     pile_ticks: u8,
@@ -143,6 +146,7 @@ impl World {
             ground_inset: 0.0,
             clumps: Vec::new(),
             pending_clumps: Vec::new(),
+            snowballs: Snowballs::default(),
             slope: angle.to_radians().tan(),
             max_depth,
             pile_ticks: 0,
@@ -186,6 +190,41 @@ impl World {
 
     pub fn clumps(&self) -> &[Clump] {
         &self.clumps
+    }
+
+    pub fn snowballs(&self) -> &Snowballs {
+        &self.snowballs
+    }
+
+    pub fn snowballs_mut(&mut self) -> &mut Snowballs {
+        &mut self.snowballs
+    }
+
+    pub fn use_snowball(&mut self, pos: [f32; 2]) {
+        if self.snowballs.throw_at(pos, &self.ground) {
+            return;
+        }
+        let [x, y] = pos;
+        let closest = self
+            .heightfields
+            .iter_mut()
+            .rev()
+            .chain(std::iter::once(&mut self.ground))
+            .filter_map(|field| {
+                let top = field.snow_y(x)?;
+                ((top - y).abs() <= 55.0).then_some((top, field))
+            })
+            .min_by(|(a, _), (b, _)| (a - y).abs().total_cmp(&(b - y).abs()));
+        if let Some((top, field)) = closest
+            && let Some((radius, mass)) = field.scoop(x)
+        {
+            self.snowballs
+                .hold([x, y.min(top - radius - 2.0)], (radius, mass));
+        }
+    }
+
+    pub fn drop_snowball(&mut self, pos: [f32; 2]) {
+        self.snowballs.drop_at(pos, &self.ground);
     }
 
     /// Updates the visible ledges. Take hidden or closing piles before calling this.
@@ -380,7 +419,7 @@ impl World {
         if self.pile_ticks == 0 {
             self.ground.relax(self.slope);
         }
-        for field in fields {
+        for field in fields.iter_mut() {
             let window_speed = field.horizontal_speed(dt);
             field.slosh(dt);
             if self.pile_ticks == 0 {
@@ -388,6 +427,8 @@ impl World {
             }
             field.shed_edges(self.slope, dt, window_speed, &mut self.clumps);
         }
+        self.snowballs
+            .step(dt, &mut self.ground, fields, &mut self.clumps);
     }
 }
 
@@ -405,7 +446,7 @@ fn airflow([x, y]: [f32; 2], time: f32, seed: u32) -> [f32; 2] {
 }
 
 fn flake_mass(size: f32) -> Mass {
-    mass(f64::from(size).powi(2) * 0.4)
+    mass(f64::from(size).powi(2) * 0.14)
 }
 
 fn land<'a>(
@@ -552,7 +593,7 @@ mod tests {
         world.step(DT);
 
         let field = &mut world.heightfields[0];
-        assert_eq!(field.heights(), &[0.8, 1.6, 0.8, 0.0, 0.0]);
+        assert_eq!(field.heights(), &[0.28, 0.56, 0.28, 0.0, 0.0]);
         assert!(world.flakes[0].pos[1] < 0.0);
         assert!(!land(
             std::slice::from_mut(field),
@@ -598,7 +639,7 @@ mod tests {
             flake_mass(4.0)
         ));
         let original = world.heightfields()[0].heights().to_vec();
-        assert_eq!(original[3..], [0.8, 3.2]);
+        assert_eq!(original[3..], [0.28, 1.12]);
         world.set_surfaces(&[surface(1, 50.0, 40.0, 0)]);
         assert_eq!(world.heightfields()[0].heights(), &original);
         assert!(world.clumps().is_empty());
@@ -703,7 +744,17 @@ mod tests {
 
     #[test]
     fn edge_spill_carries_mass_to_a_lower_window() {
-        let mut world = world((300, 300), 0);
+        let mut world = World::new(
+            Config {
+                size: (300, 300),
+                flake_count: 0,
+                pile: PileConfig {
+                    max_depth: 40.0,
+                    ..PileConfig::default()
+                },
+            },
+            17,
+        );
         let mut upper = surface(1, 90.0, 20.0, 0);
         upper.rect.width = 4.0;
         let mut lower = surface(2, 10.0, 100.0, 0);

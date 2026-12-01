@@ -35,6 +35,7 @@ pub struct FlakeInstance {
     pub opacity: f32,
     pub depth: f32,
     pub aspect: f32,
+    pub style: u32,
 }
 
 #[repr(C)]
@@ -238,7 +239,7 @@ impl Gpu {
                 })
         };
         let flake_attributes = wgpu::vertex_attr_array![
-            0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32, 4 => Float32
+            0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32, 4 => Float32, 5 => Uint32
         ];
         let pile_attributes = wgpu::vertex_attr_array![
             0 => Float32x2, 1 => Float32x2, 2 => Float32, 3 => Uint32x2, 4 => Uint32, 5 => Float32, 6 => Float32x2
