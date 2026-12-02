@@ -195,6 +195,7 @@ pub fn run_wayland(
         seats: SeatState::new(&globals, &qh),
         shm: Shm::bind(&globals, &qh).ok(),
         pointer: None,
+        last_pointer_time: 0,
         mouse_snowballs,
         registry: RegistryState::new(&globals),
         instance: wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -232,6 +233,7 @@ struct WaylandHost {
     outputs: OutputState,
     seats: SeatState,
     pointer: Option<ThemedPointer>,
+    last_pointer_time: u32,
     shm: Option<Shm>,
     mouse_snowballs: bool,
     registry: RegistryState,
@@ -334,7 +336,14 @@ impl OverlayHost for WaylandHost {
 
 impl WaylandHost {
     fn overlay_for_surface(&mut self, surface: &WlSurface) -> Option<&mut Overlay> {
-        self.overlays.iter_mut().find(|overlay| {
+        Self::find_overlay(&mut self.overlays, surface)
+    }
+
+    fn find_overlay<'a>(
+        overlays: &'a mut [Overlay],
+        surface: &WlSurface,
+    ) -> Option<&'a mut Overlay> {
+        overlays.iter_mut().find(|overlay| {
             overlay
                 .layer
                 .as_ref()

@@ -111,20 +111,36 @@ impl PointerHandler for WaylandHost {
             let (action, time) = match event.kind {
                 PointerEventKind::Press {
                     button: 272, time, ..
-                } => (SnowPointer::Press, time),
-                PointerEventKind::Motion { time } => (SnowPointer::Move, time),
+                } => {
+                    self.last_pointer_time = time;
+                    (SnowPointer::Press, time)
+                }
+                PointerEventKind::Motion { time } => {
+                    self.last_pointer_time = time;
+                    (SnowPointer::Move, time)
+                }
                 PointerEventKind::Release {
                     button: 272, time, ..
-                } => (SnowPointer::Release, time),
-                PointerEventKind::Leave { .. } => (SnowPointer::Cancel, 0),
+                } => {
+                    self.last_pointer_time = time;
+                    (SnowPointer::Release, time)
+                }
+                // Keep the throw velocity if focus leaves mid-swing instead of dropping dead.
+                PointerEventKind::Leave { .. } => (SnowPointer::Release, self.last_pointer_time),
                 _ => continue,
             };
-            if let Some(overlay) = self.overlay_for_surface(&event.surface) {
+            if let Some(overlay) = Self::find_overlay(&mut self.overlays, &event.surface) {
                 overlay.snow.pointer(
                     action,
                     [event.position.0 as f32, event.position.1 as f32],
                     time,
                 );
+                if !matches!(action, SnowPointer::Move)
+                    && let Some(layer) = overlay.layer.as_mut()
+                {
+                    let _ = layer.update_input(&self.compositor, &*overlay.snow);
+                    let _ = conn.flush();
+                }
             }
         }
     }

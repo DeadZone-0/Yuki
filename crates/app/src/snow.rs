@@ -26,6 +26,7 @@ pub struct Snow {
     monitor: MonitorId,
     count: u32,
     width: u32,
+    height: u32,
     pile: PileConfig,
     world: Option<World>,
     surfaces: Vec<Surface>,
@@ -56,17 +57,19 @@ impl Drag {
     fn moved(&mut self, position: [f32; 2], time: u32) {
         let samples = &mut self.0;
         let (last, last_time) = *samples.back().unwrap();
-        if position == last
-            || (time.wrapping_sub(last_time) > 24
-                && (position[0] - last[0]).hypot(position[1] - last[1]) < 2.0)
-        {
+        let dist = (position[0] - last[0]).hypot(position[1] - last[1]);
+        let dt = (time.wrapping_sub(last_time) as i32).max(0) as u32;
+        // Ignore stationary jitter at any polling rate so it doesn't flush a flick.
+        if position == last || (dist < 2.0 && dist * 1000.0 <= 35.0 * dt as f32) {
             return;
         }
-        if time == last_time && samples.len() > 1 {
+        if dt == 0 && samples.len() > 1 {
             samples.pop_back();
         }
         samples.push_back((position, time));
-        while samples.len() > 2 && (samples.len() > 64 || time.wrapping_sub(samples[0].1) > 64) {
+        while samples.len() > 2
+            && (samples.len() > 64 || (time.wrapping_sub(samples[0].1) as i32).max(0) > 64)
+        {
             samples.pop_front();
         }
     }
@@ -74,9 +77,9 @@ impl Drag {
     fn release(&self, time: u32) -> [f32; 2] {
         let &(last, last_time) = self.0.back().unwrap();
         let (start, start_time) = self.0[0];
-        let elapsed = last_time.wrapping_sub(start_time).max(8) as f32;
-        // A short pause before release is common even in a fast throw.
-        let age = time.wrapping_sub(last_time);
+        let elapsed = (last_time.wrapping_sub(start_time) as i32).max(8) as f32;
+        // Clamp negative clock skew so an earlier release timestamp keeps full momentum.
+        let age = (time.wrapping_sub(last_time) as i32).max(0) as u32;
         let momentum = (1.0 - age.saturating_sub(130) as f32 / 90.0).max(0.0);
         let delta = [last[0] - start[0], last[1] - start[1]];
         if delta[0].hypot(delta[1]) < 2.0 {
@@ -98,6 +101,7 @@ impl Snow {
             monitor,
             count: args.flakes,
             width: 0,
+            height: 0,
             pile: PileConfig {
                 repose_angle: args.repose_angle,
                 max_depth: args.max_pile_depth,
@@ -220,6 +224,11 @@ impl FrameSource for Snow {
     }
 
     fn snow_input(&self, rectangles: &mut Vec<[i32; 4]>) {
+        // Keep the whole overlay clickable while dragging so Wayland doesn't send Leave off the pile.
+        if self.drag.is_some() && self.width > 0 && self.height > 0 {
+            rectangles.push([0, 0, self.width as i32, self.height as i32]);
+            return;
+        }
         for pile in &self.piles {
             let [start, len] = pile.samples.map(|index| index as usize);
             let samples = &self.profile[start..start + len];
@@ -253,6 +262,7 @@ impl FrameSource for Snow {
 
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_> {
         self.width = size.0;
+        self.height = size.1;
         let now = Instant::now();
         let elapsed = self
             .last_frame
@@ -454,5 +464,17 @@ mod tests {
         assert_eq!(drag.release(10), [0.0; 2]);
         drag.moved([7.0, 28.0], 300);
         assert!(drag.release(320)[0] < 30.0);
+    }
+
+    #[test]
+    fn high_rate_tail_jitter_does_not_erase_a_flick() {
+        let mut drag = Drag::new([0.0, 200.0], 0);
+        drag.moved([30.0, 170.0], 20);
+        drag.moved([65.0, 140.0], 40);
+        for step in 1..=6 {
+            drag.moved([65.0 + step as f32 * 0.2, 140.0], 40 + step * 12);
+        }
+        let [vx, vy] = drag.release(120);
+        assert!(vx > 400.0 && vy < -400.0, "{vx} {vy}");
     }
 }
