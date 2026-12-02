@@ -107,6 +107,30 @@ impl Gpu {
         &self,
         surface: wgpu::Surface<'static>,
         flake_count: u32,
+        prefer_mailbox: bool,
+    ) -> Result<FlakeRenderer, Error> {
+        let preferred = if prefer_mailbox {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        self.attach_surface(surface, flake_count, preferred, false)
+    }
+
+    pub fn attach_x11(
+        &self,
+        surface: wgpu::Surface<'static>,
+        flake_count: u32,
+    ) -> Result<FlakeRenderer, Error> {
+        self.attach_surface(surface, flake_count, wgpu::PresentMode::Fifo, true)
+    }
+
+    fn attach_surface(
+        &self,
+        surface: wgpu::Surface<'static>,
+        flake_count: u32,
+        preferred: wgpu::PresentMode,
+        x11_argb: bool,
     ) -> Result<FlakeRenderer, Error> {
         let caps = surface.get_capabilities(&self.adapter);
         // Wayland's native convention for Inherit is premultiplied alpha.
@@ -117,6 +141,11 @@ impl Gpu {
         ]
         .into_iter()
         .find(|mode| caps.alpha_modes.contains(mode))
+        // EGL advertises Opaque even when the X11 ARGB visual carries alpha.
+        .or_else(|| {
+            (x11_argb && caps.alpha_modes.contains(&CompositeAlphaMode::Opaque))
+                .then_some(CompositeAlphaMode::Opaque)
+        })
         .ok_or(Error::Transparency)?;
         // Prefer a linear view so stored RGB stays premultiplied in compositor space.
         let format = caps
@@ -132,7 +161,11 @@ impl Gpu {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: 0,
             height: 0,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: if caps.present_modes.contains(&preferred) {
+                preferred
+            } else {
+                wgpu::PresentMode::Fifo
+            },
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],

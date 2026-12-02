@@ -31,10 +31,11 @@ impl Clump {
         mass: Mass,
     ) -> impl Iterator<Item = Self> {
         let count = mass.min(20);
+        let spray = (velocity[0].hypot(velocity[1]) * 0.14).clamp(36.0, 150.0);
         (0..count).map(move |i| {
             let angle = i as f32 * 2.399_963_1;
             let (sin, cos) = angle.sin_cos();
-            let speed = 28.0 + 9.0 * (i % 6) as f32;
+            let speed = spray * (0.45 + 0.12 * (i % 6) as f32);
             let portion = mass / count + Mass::from(i < mass % count);
             let mut grain = Self::detach(
                 [pos[0] + 3.0 * cos, pos[1] - 4.0 - 3.0 * sin.abs()],

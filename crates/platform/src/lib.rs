@@ -41,6 +41,24 @@ pub enum WindowEvent {
     Removed(WindowId),
 }
 
+pub fn window_changes<'a>(
+    old: &'a [WindowInfo],
+    new: &'a [WindowInfo],
+) -> impl Iterator<Item = WindowEvent> + 'a {
+    let updated =
+        new.iter().filter_map(
+            move |window| match old.iter().find(|old| old.id == window.id) {
+                None => Some(WindowEvent::Added(window.clone())),
+                Some(old) if old != window => Some(WindowEvent::Changed(window.clone())),
+                _ => None,
+            },
+        );
+    let removed = old.iter().filter_map(move |window| {
+        (!new.iter().any(|new| new.id == window.id)).then_some(WindowEvent::Removed(window.id))
+    });
+    updated.chain(removed)
+}
+
 pub trait WindowProvider {
     type Error: std::error::Error;
 
@@ -55,6 +73,41 @@ pub trait OverlayHost {
     type Overlay;
     type Error: std::error::Error;
 
-    /// Creates a transparent click throughalways on top overlay for a monitor.
+    /// Creates a transparent, always-on-top overlay for a monitor.
     fn create_overlay(&mut self, monitor: &MonitorInfo) -> Result<Self::Overlay, Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_window_snapshots_in_event_order() {
+        let window = |id, z_index| WindowInfo {
+            id,
+            z_index,
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            monitor: 1,
+            floating: false,
+            fullscreen: false,
+            visible: true,
+            workspace: "1".into(),
+            class: "terminal".into(),
+        };
+        let old = [window(1, 0), window(2, 1), window(3, 2)];
+        let new = [window(4, 0), window(2, 2), window(3, 2)];
+        assert_eq!(
+            window_changes(&old, &new).collect::<Vec<_>>(),
+            [
+                WindowEvent::Added(new[0].clone()),
+                WindowEvent::Changed(new[1].clone()),
+                WindowEvent::Removed(1)
+            ],
+        );
+    }
 }

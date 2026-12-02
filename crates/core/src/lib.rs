@@ -6,7 +6,7 @@ mod snowball;
 mod surface;
 
 pub use clump::Clump;
-pub use snowball::{BallPart, Snowballs};
+pub use snowball::{BallImpact, BallPart, Snowballs};
 pub use surface::{COLUMN_WIDTH, Heightfield, Rect, Surface};
 
 use rand::{Rng, SeedableRng, seq::SliceRandom};
@@ -200,9 +200,9 @@ impl World {
         &mut self.snowballs
     }
 
-    pub fn use_snowball(&mut self, pos: [f32; 2]) {
-        if self.snowballs.throw_at(pos, &self.ground) {
-            return;
+    pub fn scoop_snowball(&mut self, pos: [f32; 2]) -> bool {
+        if self.snowballs.is_holding() {
+            return false;
         }
         let [x, y] = pos;
         let closest = self
@@ -212,19 +212,22 @@ impl World {
             .chain(std::iter::once(&mut self.ground))
             .filter_map(|field| {
                 let top = field.snow_y(x)?;
-                ((top - y).abs() <= 55.0).then_some((top, field))
+                (top <= y && y < field.surface().rect.y).then_some((top, field))
             })
             .min_by(|(a, _), (b, _)| (a - y).abs().total_cmp(&(b - y).abs()));
         if let Some((top, field)) = closest
             && let Some((radius, mass)) = field.scoop(x)
         {
-            self.snowballs
-                .hold([x, y.min(top - radius - 2.0)], (radius, mass));
+            self.snowballs.hold([x, top - radius], (radius, mass));
+            true
+        } else {
+            false
         }
     }
 
-    pub fn drop_snowball(&mut self, pos: [f32; 2]) {
-        self.snowballs.drop_at(pos, &self.ground);
+    pub fn release_snowball(&mut self, velocity: [f32; 2]) {
+        self.snowballs
+            .release(velocity, &self.ground, &self.heightfields);
     }
 
     /// Updates the visible ledges. Take hidden or closing piles before calling this.

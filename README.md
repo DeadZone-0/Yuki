@@ -2,13 +2,12 @@
 
 ## Install
 
-Requires Hyprland on Linux.
+On Linux, yuki runs on Hyprland, KDE Plasma 6 on Wayland, and X11 with a compositor.
 
 ```sh
 curl -fL https://raw.githubusercontent.com/DeadZone-0/Yuki/main/install.sh -o install.sh && sh install.sh
 ```
-
-Kde plasma support and macos support coming soon
+Macos coming soon
 
 ## Run
 

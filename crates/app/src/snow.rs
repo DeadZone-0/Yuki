@@ -1,13 +1,22 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+    time::Instant,
+};
 
 use yuki_core::{
     BallPart, COLUMN_WIDTH, Config, Heightfield, PileConfig, Rect, STEPS_PER_SECOND, Surface, World,
 };
 use yuki_platform::{MonitorId, MonitorInfo, WindowId, WindowInfo};
-use yuki_platform_hyprland::{FrameSource, SnowballAction};
+use yuki_platform_hyprland::{FrameSource, SnowPointer};
 use yuki_render::{FlakeInstance, Frame, PileInstance};
 
-use crate::{Args, config::WindowRules};
+use crate::{
+    Args,
+    config::WindowRules,
+    sound::{Cue, Sound},
+};
 
 const STEP: f64 = 1.0 / STEPS_PER_SECOND as f64;
 
@@ -16,6 +25,7 @@ pub type ParkedPiles = Rc<RefCell<BTreeMap<WindowId, (MonitorId, Heightfield)>>>
 pub struct Snow {
     monitor: MonitorId,
     count: u32,
+    width: u32,
     pile: PileConfig,
     world: Option<World>,
     surfaces: Vec<Surface>,
@@ -26,8 +36,8 @@ pub struct Snow {
     parked: ParkedPiles,
     snow_line_offset: f32,
     instances: Vec<FlakeInstance>,
-    snowball_actions: Vec<(SnowballAction, [f32; 2])>,
-    incoming_ball: Option<((f32, u64), [f32; 2])>,
+    drag: Option<Drag>,
+    sound: Sound,
     piles: Vec<PileInstance>,
     profile: Vec<f32>,
     sparkle_start: Option<Instant>,
@@ -36,16 +46,58 @@ pub struct Snow {
     fps: Option<(Instant, u32)>,
 }
 
+struct Drag(VecDeque<([f32; 2], u32)>);
+
+impl Drag {
+    fn new(position: [f32; 2], time: u32) -> Self {
+        Self(VecDeque::from([(position, time)]))
+    }
+
+    fn moved(&mut self, position: [f32; 2], time: u32) {
+        let samples = &mut self.0;
+        let (last, last_time) = *samples.back().unwrap();
+        if position == last
+            || (time.wrapping_sub(last_time) > 24
+                && (position[0] - last[0]).hypot(position[1] - last[1]) < 2.0)
+        {
+            return;
+        }
+        if time == last_time && samples.len() > 1 {
+            samples.pop_back();
+        }
+        samples.push_back((position, time));
+        while samples.len() > 2 && (samples.len() > 64 || time.wrapping_sub(samples[0].1) > 64) {
+            samples.pop_front();
+        }
+    }
+
+    fn release(&self, time: u32) -> [f32; 2] {
+        let &(last, last_time) = self.0.back().unwrap();
+        let (start, start_time) = self.0[0];
+        let elapsed = last_time.wrapping_sub(start_time).max(8) as f32;
+        // A short pause before release is common even in a fast throw.
+        let age = time.wrapping_sub(last_time);
+        let momentum = (1.0 - age.saturating_sub(130) as f32 / 90.0).max(0.0);
+        let delta = [last[0] - start[0], last[1] - start[1]];
+        if delta[0].hypot(delta[1]) < 2.0 {
+            return [0.0; 2];
+        }
+        delta.map(|distance| distance * 1000.0 / elapsed * momentum)
+    }
+}
+
 impl Snow {
     pub fn new(
         monitor: MonitorId,
         args: &Args,
         rules: Rc<WindowRules>,
         parked: ParkedPiles,
+        sound: Sound,
     ) -> Self {
         Self {
             monitor,
             count: args.flakes,
+            width: 0,
             pile: PileConfig {
                 repose_angle: args.repose_angle,
                 max_depth: args.max_pile_depth,
@@ -57,10 +109,10 @@ impl Snow {
             rules,
             surfaces_changed: false,
             parked,
-            snow_line_offset: args.snow_line_offset,
+            snow_line_offset: args.snow_line_offset.unwrap_or_default(),
             instances: Vec::with_capacity(args.flakes as usize),
-            snowball_actions: Vec::new(),
-            incoming_ball: None,
+            drag: None,
+            sound,
             piles: Vec::new(),
             profile: Vec::new(),
             sparkle_start: (!args.no_sparkles).then(Instant::now),
@@ -82,7 +134,6 @@ impl FrameSource for Snow {
         self.surfaces.clear();
         self.occluders.clear();
         if let Some(monitor) = monitor {
-            // Both IPC geometry and the layer surface use logical pixels.
             for window in windows.iter().filter(|window| window.visible) {
                 let surface = Surface {
                     id: window.id,
@@ -126,40 +177,82 @@ impl FrameSource for Snow {
 
     fn paused(&mut self) {
         self.last_frame = None;
-        self.snowball_actions.clear();
+        self.pointer(SnowPointer::Cancel, [0.0; 2], 0);
         if let Some((_, frames)) = &mut self.fps {
             *frames = 0;
         }
     }
 
-    fn snowball(&mut self, action: SnowballAction, pos: [f32; 2]) {
-        self.snowball_actions.push((action, pos));
+    fn pointer(&mut self, event: SnowPointer, pos: [f32; 2], time: u32) {
+        let Some(world) = &mut self.world else {
+            return;
+        };
+        match event {
+            SnowPointer::Press => {
+                if self.drag.is_none() && world.scoop_snowball(pos) {
+                    self.drag = Some(Drag::new(pos, time));
+                    self.sound
+                        .play(Cue::Scoop, 0.44, sound_pan(pos[0], self.width));
+                }
+            }
+            SnowPointer::Move => {
+                if let Some(drag) = &mut self.drag {
+                    drag.moved(pos, time);
+                    world.snowballs_mut().carry(pos);
+                }
+            }
+            SnowPointer::Release => {
+                if let Some(mut drag) = self.drag.take() {
+                    let (last, _) = *drag.0.back().unwrap();
+                    if (pos[0] - last[0]).hypot(pos[1] - last[1]) >= 2.0 {
+                        drag.moved(pos, time);
+                        world.snowballs_mut().carry(pos);
+                    }
+                    world.release_snowball(drag.release(time));
+                }
+            }
+            SnowPointer::Cancel => {
+                if self.drag.take().is_some() {
+                    world.release_snowball([0.0; 2]);
+                }
+            }
+        }
     }
 
-    fn is_holding_snowball(&self) -> bool {
-        self.incoming_ball.is_some()
-            || self
-                .world
-                .as_ref()
-                .is_some_and(|world| world.snowballs().is_holding())
-    }
-
-    fn take_held_snowball(&mut self) -> Option<(f32, u64)> {
-        self.incoming_ball
-            .take()
-            .map(|(body, _)| body)
-            .or_else(|| self.world.as_mut()?.snowballs_mut().take_held())
-    }
-
-    fn carry_snowball(&mut self, pos: [f32; 2], incoming: Option<(f32, u64)>) {
-        if let Some(world) = &mut self.world {
-            world.snowballs_mut().carry(pos, incoming);
-        } else if let Some(body) = incoming.or(self.incoming_ball.map(|(body, _)| body)) {
-            self.incoming_ball = Some((body, pos));
+    fn snow_input(&self, rectangles: &mut Vec<[i32; 4]>) {
+        for pile in &self.piles {
+            let [start, len] = pile.samples.map(|index| index as usize);
+            let samples = &self.profile[start..start + len];
+            let [x, y] = pile.origin;
+            let bottom = y.floor() as i32;
+            for (column, pair) in samples.windows(2).enumerate() {
+                let left = column as f32 * pile.column_width;
+                let right = (left + pile.column_width).min(pile.clip_x[1]);
+                let x0 = (x + left.max(pile.clip_x[0])).ceil() as i32;
+                let x1 = if right == pile.clip_x[1] {
+                    (x + right).floor()
+                } else {
+                    (x + right).ceil()
+                } as i32;
+                let top = (y - pair[0].min(pair[1])).ceil() as i32;
+                if x1 <= x0 || bottom - top < 2 {
+                    continue;
+                }
+                if let Some(last) = rectangles.last_mut()
+                    && last[0] + last[2] == x0
+                    && last[1] == top
+                    && last[3] == bottom - top
+                {
+                    last[2] = x1 - last[0];
+                } else {
+                    rectangles.push([x0, top, x1 - x0, bottom - top]);
+                }
+            }
         }
     }
 
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_> {
+        self.width = size.0;
         let now = Instant::now();
         let elapsed = self
             .last_frame
@@ -188,21 +281,21 @@ impl FrameSource for Snow {
             world.set_occluders(&self.occluders);
             self.surfaces_changed = false;
         }
-        if let Some((body, pos)) = self.incoming_ball.take() {
-            world.snowballs_mut().carry(pos, Some(body));
-        }
-        for (action, pos) in self.snowball_actions.drain(..) {
-            match action {
-                SnowballAction::Use => world.use_snowball(pos),
-                SnowballAction::Drop => world.drop_snowball(pos),
-            }
-        }
-
         // After an output wakes up, resume without replaying the missed frames.
         self.remainder += elapsed.min(0.1);
         while self.remainder >= STEP {
             world.step(STEP as f32);
             self.remainder -= STEP;
+        }
+
+        if let Some(impact) = world.snowballs_mut().take_impact() {
+            let (cue, volume) = if impact.broke {
+                (Cue::Break, (impact.speed / 1000.0).clamp(0.24, 0.62))
+            } else {
+                (Cue::Land, (impact.speed / 700.0).clamp(0.15, 0.35))
+            };
+            self.sound
+                .play(cue, volume, sound_pan(impact.x, self.width));
         }
 
         let t = (self.remainder / STEP) as f32;
@@ -275,6 +368,10 @@ impl FrameSource for Snow {
     }
 }
 
+fn sound_pan(x: f32, width: u32) -> f32 {
+    (2.0 * x / width.max(1) as f32 - 1.0).clamp(-1.0, 1.0) * 0.65
+}
+
 fn interpolate(from: [f32; 2], to: [f32; 2], t: f32) -> [f32; 2] {
     [
         from[0] + (to[0] - from[0]) * t,
@@ -309,4 +406,53 @@ fn collect_pile(
         seed: (surface.id % 1021) as u32,
         sparkle_time,
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Drag;
+
+    #[test]
+    fn flick_survives_release_delay_and_timestamp_wrap() {
+        let mut drag = Drag::new([5.0, 30.0], u32::MAX - 59);
+        for (pos, time) in [
+            ([17.0, 22.0], u32::MAX - 39),
+            ([29.0, 14.0], u32::MAX - 19),
+            ([30.0, 14.0], 0),
+        ] {
+            drag.moved(pos, time);
+        }
+        let velocity = drag.release(100);
+        assert!(velocity[0] > 400.0 && velocity[1] < -250.0);
+        assert_eq!(drag.release(300), [0.0; 2]);
+    }
+
+    #[test]
+    fn a_short_flick_after_a_pause_keeps_its_speed_despite_tail_jitter() {
+        let mut drag = Drag::new([0.0, 100.0], 0);
+        drag.moved([0.0, 70.0], 140);
+        drag.moved([18.0, 70.0], 300);
+        drag.moved([33.0, 71.0], 316);
+        drag.moved([47.0, 71.0], 332);
+        drag.moved([46.4, 71.4], 380);
+        let [x, y] = drag.release(427);
+        assert!(x > 390.0 && y.abs() < 100.0, "{x} {y}");
+    }
+
+    #[test]
+    fn continuous_small_movements_keep_their_velocity_at_release() {
+        let mut drag = Drag::new([0.0, 50.0], 0);
+        for frame in 1..=80 {
+            drag.moved([frame as f32 * 0.6, 50.0], frame * 4);
+        }
+        assert!((drag.release(322)[0] - 150.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn slow_drag_and_click_without_movement_stay_soft() {
+        let mut drag = Drag::new([5.0, 30.0], 0);
+        assert_eq!(drag.release(10), [0.0; 2]);
+        drag.moved([7.0, 28.0], 300);
+        assert!(drag.release(320)[0] < 30.0);
+    }
 }

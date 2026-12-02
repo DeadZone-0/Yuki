@@ -2,15 +2,19 @@
 
 use clap::Parser;
 
-#[cfg(all(target_os = "linux", feature = "hyprland"))]
+#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
+mod backend;
+#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
 mod config;
-#[cfg(all(target_os = "linux", feature = "hyprland"))]
+#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
 mod snow;
+#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
+mod sound;
 
 #[derive(Parser)]
 #[command(version, about = "A desktop snow overlay")]
 #[command(
-    after_help = "Super+Shift+left click scoops snow or throws a held ball. Flick to throw farther. Super+Shift+right click drops it."
+    after_help = "Left-click a snow pile and hold to scoop. Drag, then release to drop or flick the snowball."
 )]
 struct Args {
     /// Number of snowflakes per output.
@@ -33,22 +37,36 @@ struct Args {
     #[arg(long)]
     no_sparkles: bool,
 
-    /// Disable the snowball mouse shortcuts.
+    /// Keep snow piles click-through.
     #[arg(long)]
     no_mouse: bool,
 
+    /// Mute snowball sounds.
+    #[arg(long)]
+    no_sound: bool,
+
     /// Snow-line offset in logical pixels. Positive values move it down.
-    #[arg(long, default_value_t = -2.0, allow_negative_numbers = true)]
-    snow_line_offset: f32,
+    #[arg(long, allow_negative_numbers = true)]
+    snow_line_offset: Option<f32>,
 
     /// TOML file with window rules.
     #[arg(long)]
     config: Option<std::path::PathBuf>,
 }
 
-#[cfg(all(target_os = "linux", feature = "hyprland"))]
+#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    use yuki_platform::MonitorId;
+    use yuki_platform_hyprland::FrameSource;
+
+    let mut args = Args::parse();
+    let backend = backend::detect()?;
+    args.snow_line_offset
+        .get_or_insert(if backend == backend::Backend::Hyprland {
+            -2.0
+        } else {
+            0.0
+        });
     anyhow::ensure!(
         (0.0..=89.0).contains(&args.repose_angle),
         "--repose-angle must be between 0 and 89"
@@ -58,29 +76,45 @@ fn main() -> anyhow::Result<()> {
         "--max-pile-depth must be finite and nonnegative"
     );
     anyhow::ensure!(
-        args.snow_line_offset.is_finite(),
+        args.snow_line_offset.is_none_or(f32::is_finite),
         "--snow-line-offset must be finite"
     );
     let rules = std::rc::Rc::new(config::WindowRules::load(args.config.as_deref())?);
     let parked = snow::ParkedPiles::default();
     tracing_subscriber::fmt::init();
-    yuki_platform_hyprland::run(
-        args.flakes,
-        args.flakes != 0 || args.debug,
-        !args.no_mouse,
-        move |monitor| {
-            Box::new(snow::Snow::new(
-                monitor,
-                &args,
-                rules.clone(),
-                parked.clone(),
-            ))
-        },
-    )?;
+    let flake_count = args.flakes;
+    let animate = flake_count != 0 || args.debug;
+    let mouse = !args.no_mouse;
+    let sound = sound::Sound::new(args.no_sound || args.no_mouse || !animate);
+    let new_snow = move |monitor: MonitorId| -> Box<dyn FrameSource> {
+        Box::new(snow::Snow::new(
+            monitor,
+            &args,
+            rules.clone(),
+            parked.clone(),
+            sound.clone(),
+        ))
+    };
+
+    tracing::debug!(?backend, "selected desktop backend");
+    match backend {
+        #[cfg(feature = "hyprland")]
+        backend::Backend::Hyprland => {
+            yuki_platform_hyprland::run(flake_count, animate, mouse, new_snow)?
+        }
+        #[cfg(feature = "kde")]
+        backend::Backend::KdeWayland => {
+            yuki_platform_kde::run_wayland(flake_count, animate, mouse, new_snow)?
+        }
+        #[cfg(feature = "kde")]
+        backend::Backend::X11 => yuki_platform_kde::run_x11(flake_count, animate, mouse, new_snow)?,
+        #[allow(unreachable_patterns)]
+        _ => anyhow::bail!("yuki was built without the {backend:?} backend"),
+    }
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", feature = "hyprland")))]
+#[cfg(not(all(target_os = "linux", any(feature = "hyprland", feature = "kde"))))]
 fn main() {
     Args::parse();
 }

@@ -7,7 +7,7 @@ fail() {
 }
 
 release_asset() {
-    [ "$(uname -s)" = Linux ] || fail "yuki currently runs on Linux with Hyprland."
+    [ "$(uname -s)" = Linux ] || fail "yuki requires Linux."
     arch=$(uname -m)
     case "$arch" in
         x86_64|aarch64) ;;
@@ -131,7 +131,3 @@ case ":${PATH:-}:" in
         printf '%s\n' 'Open a new terminal to run yuki by name.'
         ;;
 esac
-
-if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
-    printf '%s\n' "Run yuki from a Hyprland session."
-fi

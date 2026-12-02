@@ -2,8 +2,8 @@
 
 #![cfg(target_os = "linux")]
 
-mod mouse;
 mod pause;
+mod pointer;
 mod windows;
 
 use std::ptr::NonNull;
@@ -35,6 +35,7 @@ use smithay_client_toolkit::{
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
+    seat::{SeatState, pointer::ThemedPointer},
     shell::{
         WaylandSurface,
         wlr_layer::{
@@ -42,9 +43,10 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
+    shm::{Shm, ShmHandler},
 };
 use wayland_backend::client::{Backend, WaylandError};
-pub use windows::{HyprlandWindows, IpcError};
+pub use windows::{HyprlandWindows, IpcError, OutputStatus};
 use yuki_platform::{MonitorId, MonitorInfo, OverlayHost, Rect, WindowInfo, WindowProvider};
 use yuki_render::{FlakeRenderer, Frame, Gpu};
 
@@ -74,12 +76,16 @@ pub enum Error {
     Flush(#[from] WaylandError),
     #[error(transparent)]
     Ipc(#[from] IpcError),
+    #[error("could not start Wayland window tracking")]
+    Provider(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 #[derive(Clone, Copy)]
-pub enum SnowballAction {
-    Use,
-    Drop,
+pub enum SnowPointer {
+    Press,
+    Move,
+    Release,
+    Cancel,
 }
 
 pub trait FrameSource {
@@ -90,10 +96,8 @@ pub trait FrameSource {
         ground_inset: f32,
     );
     fn paused(&mut self);
-    fn snowball(&mut self, action: SnowballAction, pos: [f32; 2]);
-    fn is_holding_snowball(&self) -> bool;
-    fn take_held_snowball(&mut self) -> Option<(f32, u64)>;
-    fn carry_snowball(&mut self, pos: [f32; 2], incoming: Option<(f32, u64)>);
+    fn pointer(&mut self, event: SnowPointer, pos: [f32; 2], time: u32);
+    fn snow_input(&self, rectangles: &mut Vec<[i32; 4]>);
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_>;
 }
 
@@ -101,6 +105,63 @@ pub fn run(
     flake_count: u32,
     animate: bool,
     mouse_snowballs: bool,
+    new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
+) -> Result<(), Error> {
+    run_wayland(
+        flake_count,
+        animate,
+        true,
+        mouse_snowballs,
+        |wake| Ok(Box::new(HyprlandWindows::connect(wake)?)),
+        new_snow,
+    )
+}
+
+pub trait WaylandWindows {
+    fn refresh(&mut self);
+    fn revision(&self) -> u64;
+    fn known_windows(&self) -> &[WindowInfo];
+    fn output(&self, name: &str) -> Option<OutputStatus>;
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn idle_inhibited(&self) -> bool {
+        false
+    }
+}
+
+impl WaylandWindows for HyprlandWindows {
+    fn refresh(&mut self) {
+        for update in self.changes() {
+            if let Err(error) = update {
+                tracing::warn!(%error, "could not refresh Hyprland windows");
+            }
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn known_windows(&self) -> &[WindowInfo] {
+        self.known_windows()
+    }
+    fn output(&self, name: &str) -> Option<OutputStatus> {
+        self.output(name)
+    }
+    fn enabled(&self) -> bool {
+        self.enabled()
+    }
+    fn idle_inhibited(&self) -> bool {
+        self.idle_inhibited()
+    }
+}
+
+pub fn run_wayland(
+    flake_count: u32,
+    animate: bool,
+    hyprland: bool,
+    mouse_snowballs: bool,
+    connect_windows: impl FnOnce(Box<dyn Fn() + Send + Sync>) -> Result<Box<dyn WaylandWindows>, Error>,
     new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
 ) -> Result<(), Error> {
     let connection = Connection::connect_to_env()?;
@@ -116,10 +177,10 @@ pub fn run(
             signal.wakeup();
         }
     })?;
-    let windows = HyprlandWindows::connect({
+    let windows = connect_windows(Box::new({
         let signal = signal.clone();
         move || signal.wakeup()
-    })?;
+    }))?;
 
     let mut host = WaylandHost {
         compositor: CompositorState::bind(&globals, &qh)
@@ -131,6 +192,10 @@ pub fn run(
             .ok()
             .zip(globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok()),
         outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
+        shm: Shm::bind(&globals, &qh).ok(),
+        pointer: None,
+        mouse_snowballs,
         registry: RegistryState::new(&globals),
         instance: wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
@@ -142,7 +207,8 @@ pub fn run(
         new_snow: Box::new(new_snow),
         overlays: Vec::new(),
         locked: false,
-        idle_inhibited: pause::subscribe(&globals, &qh),
+        idle_inhibited: hyprland && pause::subscribe(&globals, &qh),
+        hyprland,
         windows,
         backend: connection.backend(),
         qh,
@@ -153,7 +219,6 @@ pub fn run(
     WaylandSource::new(connection.clone(), queue)
         .insert(event_loop.handle())
         .map_err(|err| err.error)?;
-    let _mouse = (animate && mouse_snowballs).then(mouse::MouseBindings::install);
     event_loop.run(None, &mut host, WaylandHost::draw)?;
     host.overlays.clear();
     connection.flush()?;
@@ -165,6 +230,10 @@ struct WaylandHost {
     layer_shell: LayerShell,
     fractional_scaling: Option<(WpFractionalScaleManagerV1, WpViewporter)>,
     outputs: OutputState,
+    seats: SeatState,
+    pointer: Option<ThemedPointer>,
+    shm: Option<Shm>,
+    mouse_snowballs: bool,
     registry: RegistryState,
     instance: wgpu::Instance,
     gpu: Option<Gpu>,
@@ -174,7 +243,8 @@ struct WaylandHost {
     overlays: Vec<Overlay>,
     locked: bool,
     idle_inhibited: bool,
-    windows: HyprlandWindows,
+    hyprland: bool,
+    windows: Box<dyn WaylandWindows>,
     backend: Backend,
     qh: QueueHandle<Self>,
     signal: LoopSignal,
@@ -189,6 +259,7 @@ struct Overlay {
     integer_scale: u32,
     window_revision: Option<u64>,
     fullscreen_focused: bool,
+    margins: [i32; 4],
 }
 
 struct LayerOverlay {
@@ -199,6 +270,8 @@ struct LayerOverlay {
     fractional_scale: Option<u32>,
     last_frame: Option<((u32, u32), u32)>,
     frame_pending: bool,
+    input_rects: Vec<[i32; 4]>,
+    next_input_rects: Vec<[i32; 4]>,
 }
 
 impl Drop for LayerOverlay {
@@ -254,39 +327,12 @@ impl OverlayHost for WaylandHost {
             integer_scale: monitor.scale as u32,
             window_revision: None,
             fullscreen_focused: false,
+            margins: [0; 4],
         })
     }
 }
 
 impl WaylandHost {
-    fn overlay_at(&self, [x, y]: [f64; 2]) -> Option<(usize, [f32; 2])> {
-        self.overlays
-            .iter()
-            .enumerate()
-            .find_map(|(index, overlay)| {
-                if overlay.fullscreen_focused {
-                    return None;
-                }
-                let info = self.outputs.info(&overlay.output)?;
-                let rect = self.windows.monitor(info.name.as_deref()?)?.rect;
-                let (x, y) = (x - rect.x, y - rect.y);
-                ((0.0..rect.width).contains(&x) && (0.0..rect.height).contains(&y))
-                    .then_some((index, [x as f32, y as f32]))
-            })
-    }
-
-    fn carry_snowball(&mut self, index: usize, pos: [f32; 2]) {
-        let incoming = if self.overlays[index].snow.is_holding_snowball() {
-            None
-        } else {
-            self.overlays
-                .iter_mut()
-                .filter(|overlay| !overlay.fullscreen_focused)
-                .find_map(|overlay| overlay.snow.take_held_snowball())
-        };
-        self.overlays[index].snow.carry_snowball(pos, incoming);
-    }
-
     fn overlay_for_surface(&mut self, surface: &WlSurface) -> Option<&mut Overlay> {
         self.overlays.iter_mut().find(|overlay| {
             overlay
@@ -296,18 +342,27 @@ impl WaylandHost {
         })
     }
 
-    fn create_layer(&mut self, output: &WlOutput) -> Result<LayerOverlay, Error> {
+    fn create_layer(
+        &mut self,
+        output: &WlOutput,
+        [top, right, bottom, left]: [i32; 4],
+    ) -> Result<LayerOverlay, Error> {
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
-            Layer::Overlay,
+            if self.hyprland {
+                Layer::Overlay
+            } else {
+                Layer::Top
+            },
             Some("yuki"),
             Some(output),
         );
         layer.set_anchor(Anchor::all());
         layer.set_size(0, 0);
         layer.set_exclusive_zone(-1);
+        layer.set_margin(top, right, bottom, left);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
 
         let surface = layer.wl_surface();
@@ -325,7 +380,8 @@ impl WaylandHost {
             .gpu
             .as_ref()
             .unwrap()
-            .attach(target, self.flake_count)?;
+            // KWin is already pacing us via frame callbacks. Avoid an extra FIFO wait.
+            .attach(target, self.flake_count, !self.hyprland)?;
         let viewport = self
             .fractional_scaling
             .as_ref()
@@ -345,6 +401,8 @@ impl WaylandHost {
             fractional_scale: None,
             last_frame: None,
             frame_pending: false,
+            input_rects: Vec::new(),
+            next_input_rects: Vec::new(),
         })
     }
 }
@@ -361,44 +419,37 @@ impl WaylandHost {
         if self.error.is_some() {
             return;
         }
-        for update in self.windows.changes() {
-            if let Err(error) = update {
-                tracing::warn!(%error, "could not refresh Hyprland windows");
-            }
-        }
+        self.windows.refresh();
         // Let every output park its piles before any output draws.
         for overlay in &mut self.overlays {
-            if overlay.window_revision != Some(self.windows.revision) {
+            if overlay.window_revision != Some(self.windows.revision()) {
                 let status = self
                     .outputs
                     .info(&overlay.output)
                     .and_then(|info| self.windows.output(info.name.as_deref()?));
-                overlay.fullscreen_focused = status.is_some_and(|status| status.fullscreen_focused);
+                overlay.fullscreen_focused =
+                    status.map_or(!self.hyprland, |status| status.fullscreen_focused);
+                let margins = status.map_or([0; 4], |status| status.margins);
+                if margins != overlay.margins {
+                    overlay.margins = margins;
+                    if let Some(layer) = &overlay.layer {
+                        let [top, right, bottom, left] = margins;
+                        layer.surface.set_margin(top, right, bottom, left);
+                        layer.surface.wl_surface().commit();
+                    }
+                }
                 overlay.snow.set_windows(
                     self.windows.known_windows(),
                     status.map(|status| status.monitor),
                     status.map_or(0.0, |status| status.bottom_reserved),
                 );
-                overlay.window_revision = Some(self.windows.revision);
+                overlay.window_revision = Some(self.windows.revision());
             }
         }
         let paused = self.locked
             || !self.windows.enabled()
             || self.idle_inhibited
             || self.windows.idle_inhibited();
-        let cursor = self.windows.take_cursor();
-        let actions = self.windows.take_snowball_actions();
-        if !paused && self.animate {
-            if let Some((index, pos)) = cursor.and_then(|pos| self.overlay_at(pos)) {
-                self.carry_snowball(index, pos);
-            }
-            for (action, pos) in actions {
-                if let Some((index, pos)) = self.overlay_at(pos) {
-                    self.carry_snowball(index, pos);
-                    self.overlays[index].snow.snowball(action, pos);
-                }
-            }
-        }
         for index in 0..self.overlays.len() {
             let overlay = &mut self.overlays[index];
             if paused || overlay.fullscreen_focused || !self.animate {
@@ -410,7 +461,8 @@ impl WaylandHost {
             }
             if overlay.layer.is_none() {
                 let output = overlay.output.clone();
-                match self.create_layer(&output) {
+                let margins = overlay.margins;
+                match self.create_layer(&output, margins) {
                     Ok(layer) => self.overlays[index].layer = Some(layer),
                     Err(error) => {
                         self.fail(error);
@@ -419,40 +471,64 @@ impl WaylandHost {
                 }
             }
             let overlay = &mut self.overlays[index];
-            if let Err(error) = overlay.layer.as_mut().unwrap().draw(
+            let layer = overlay.layer.as_mut().unwrap();
+            let presented = match layer.draw(
                 self.gpu.as_ref().unwrap(),
                 &self.qh,
                 overlay.integer_scale,
                 &mut *overlay.snow,
             ) {
+                Ok(presented) => presented,
+                Err(error) => {
+                    self.fail(error.into());
+                    return;
+                }
+            };
+            if presented
+                && self.mouse_snowballs
+                && let Err(error) = layer.update_input(&self.compositor, &*overlay.snow)
+            {
                 self.fail(error.into());
                 return;
             }
         }
-        self.windows.track_cursor(
-            !paused
-                && self.animate
-                && self.overlays.iter().any(|overlay| {
-                    !overlay.fullscreen_focused && overlay.snow.is_holding_snowball()
-                }),
-        );
     }
 }
 
 impl LayerOverlay {
+    fn update_input(
+        &mut self,
+        compositor: &CompositorState,
+        snow: &dyn FrameSource,
+    ) -> Result<(), GlobalError> {
+        self.next_input_rects.clear();
+        snow.snow_input(&mut self.next_input_rects);
+        if self.input_rects != self.next_input_rects {
+            let region = Region::new(compositor)?;
+            for &[x, y, width, height] in &self.next_input_rects {
+                region.wl_region().add(x, y, width, height);
+            }
+            let surface = self.surface.wl_surface();
+            surface.set_input_region(Some(region.wl_region()));
+            surface.commit();
+            std::mem::swap(&mut self.input_rects, &mut self.next_input_rects);
+        }
+        Ok(())
+    }
+
     fn draw(
         &mut self,
         gpu: &Gpu,
         qh: &QueueHandle<WaylandHost>,
         integer_scale: u32,
         snow: &mut dyn FrameSource,
-    ) -> Result<(), yuki_render::Error> {
+    ) -> Result<bool, yuki_render::Error> {
         let Some(size) = self.configured_size else {
-            return Ok(());
+            return Ok(false);
         };
         let scale = self.fractional_scale.unwrap_or(integer_scale * SCALE_UNIT);
         if self.frame_pending {
-            return Ok(());
+            return Ok(false);
         }
 
         let surface = self.surface.wl_surface();
@@ -485,7 +561,7 @@ impl LayerOverlay {
             surface.commit();
             self.frame_pending = true;
         }
-        Ok(())
+        Ok(presented)
     }
 }
 
@@ -654,7 +730,7 @@ impl ProvidesRegistryState for WaylandHost {
         &mut self.registry
     }
 
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 #[cfg(test)]
