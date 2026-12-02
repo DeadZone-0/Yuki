@@ -3025,7 +3025,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "yuki"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rand",
  "rand_pcg",
@@ -3051,14 +3051,14 @@ dependencies = [
 
 [[package]]
 name = "yuki-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "yuki-render",
 ]
 
 [[package]]
 name = "yuki-platform-hyprland"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ctrlc",
  "pollster",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-platform-kde"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ctrlc",
  "pollster",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-platform-macos"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "yuki-render"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "thiserror 2.0.21",

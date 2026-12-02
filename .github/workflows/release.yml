@@ -19,39 +19,31 @@ jobs:
             asset: yuki-linux-aarch64
           - runner: macos-latest
             asset: yuki-macos-arm64
-          - runner: macos-latest
-            target: x86_64-apple-darwin
-            asset: yuki-macos-x86_64
     runs-on: ${{ matrix.runner }}
     env:
       ASSET: ${{ matrix.asset }}
-      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal
-      - if: matrix.target == ''
-        run: cargo +stable test --locked --release --workspace
-      - run: |
-          if [ -n "$TARGET" ]; then
-            rustup target add "$TARGET"
-          fi
-          cargo +stable build --locked --release ${TARGET:+--target "$TARGET"} -p yuki
+      - run: cargo +stable test --locked --release --workspace
+      - run: cargo +stable build --locked --release -p yuki
       - name: Package binary
         run: |
           mkdir dist
-          cp "target/${TARGET:+$TARGET/}release/yuki" "dist/$ASSET"
+          cp target/release/yuki "dist/$ASSET"
           cd dist
-          if [ -z "$TARGET" ]; then
-            version=$("./$ASSET" --version)
-            if [ "$version" != "yuki ${GITHUB_REF_NAME#v}" ]; then
-              echo "Tag $GITHUB_REF_NAME does not match $version" >&2
-              exit 1
-            fi
+          version=$("./$ASSET" --version)
+          if [ "$version" != "yuki ${GITHUB_REF_NAME#v}" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match $version" >&2
+            exit 1
           fi
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$ASSET" > "$ASSET.sha256"
-          else
+          if [ "$(uname -s)" = Darwin ]; then
+            (cd .. && rustup target add x86_64-apple-darwin && cargo +stable build --locked --release --target x86_64-apple-darwin -p yuki)
+            cp ../target/x86_64-apple-darwin/release/yuki yuki-macos-x86_64
             shasum -a 256 "$ASSET" > "$ASSET.sha256"
+            shasum -a 256 yuki-macos-x86_64 > yuki-macos-x86_64.sha256
+          else
+            sha256sum "$ASSET" > "$ASSET.sha256"
           fi
       - uses: actions/upload-artifact@v7
         with:
