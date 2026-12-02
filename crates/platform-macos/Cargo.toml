@@ -2,3 +2,66 @@
 name = "yuki-platform-macos"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+thiserror = "2"
+tracing = "0.1"
+yuki-platform = { path = "../platform" }
+yuki-render = { path = "../render" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+    "bitflags",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "objc2",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGGeometry",
+    "CGSession",
+    "CGWindow",
+    "CGWindowLevel",
+    "bitflags",
+    "objc2",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDictionary",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+wgpu = { workspace = true, features = ["metal"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

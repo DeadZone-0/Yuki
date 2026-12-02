@@ -14,28 +14,45 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-22.04
-            arch: x86_64
+            asset: yuki-linux-x86_64
           - runner: ubuntu-22.04-arm
-            arch: aarch64
+            asset: yuki-linux-aarch64
+          - runner: macos-latest
+            asset: yuki-macos-arm64
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+            asset: yuki-macos-x86_64
     runs-on: ${{ matrix.runner }}
     env:
-      ASSET: yuki-linux-${{ matrix.arch }}
+      ASSET: ${{ matrix.asset }}
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable test --locked --release --workspace
-      - run: cargo +stable build --locked --release -p yuki
+      - if: matrix.target == ''
+        run: cargo +stable test --locked --release --workspace
+      - run: |
+          if [ -n "$TARGET" ]; then
+            rustup target add "$TARGET"
+          fi
+          cargo +stable build --locked --release ${TARGET:+--target "$TARGET"} -p yuki
       - name: Package binary
         run: |
           mkdir dist
-          cp target/release/yuki "dist/$ASSET"
+          cp "target/${TARGET:+$TARGET/}release/yuki" "dist/$ASSET"
           cd dist
-          version=$("./$ASSET" --version)
-          if [ "$version" != "yuki ${GITHUB_REF_NAME#v}" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match $version" >&2
-            exit 1
+          if [ -z "$TARGET" ]; then
+            version=$("./$ASSET" --version)
+            if [ "$version" != "yuki ${GITHUB_REF_NAME#v}" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match $version" >&2
+              exit 1
+            fi
           fi
-          sha256sum "$ASSET" > "$ASSET.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ASSET" > "$ASSET.sha256"
+          else
+            shasum -a 256 "$ASSET" > "$ASSET.sha256"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ASSET }}
@@ -50,11 +67,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v7
         with:
-          pattern: yuki-linux-*
+          pattern: yuki-*
           path: dist
           merge-multiple: true
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/yuki-linux-* --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/yuki-* --verify-tag --generate-notes

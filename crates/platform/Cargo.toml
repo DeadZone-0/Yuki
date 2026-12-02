@@ -2,3 +2,6 @@
 name = "yuki-platform"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+yuki-render = { path = "../render" }

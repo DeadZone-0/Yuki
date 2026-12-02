@@ -28,7 +28,7 @@ pub struct Sound(Option<SyncSender<(Cue, f32, f32)>>);
 
 impl Sound {
     pub fn new(muted: bool) -> Self {
-        if muted {
+        if muted || !cfg!(target_os = "linux") {
             return Self::default();
         }
         let (sender, receiver) = mpsc::sync_channel::<(Cue, f32, f32)>(8);

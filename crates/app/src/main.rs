@@ -4,11 +4,20 @@ use clap::Parser;
 
 #[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
 mod backend;
-#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
+#[cfg(any(
+    all(target_os = "linux", any(feature = "hyprland", feature = "kde")),
+    all(target_os = "macos", feature = "macos"),
+))]
 mod config;
-#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
+#[cfg(any(
+    all(target_os = "linux", any(feature = "hyprland", feature = "kde")),
+    all(target_os = "macos", feature = "macos"),
+))]
 mod snow;
-#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
+#[cfg(any(
+    all(target_os = "linux", any(feature = "hyprland", feature = "kde")),
+    all(target_os = "macos", feature = "macos"),
+))]
 mod sound;
 
 #[derive(Parser)]
@@ -54,19 +63,24 @@ struct Args {
     config: Option<std::path::PathBuf>,
 }
 
-#[cfg(all(target_os = "linux", any(feature = "hyprland", feature = "kde")))]
+#[cfg(any(
+    all(target_os = "linux", any(feature = "hyprland", feature = "kde")),
+    all(target_os = "macos", feature = "macos"),
+))]
 fn main() -> anyhow::Result<()> {
-    use yuki_platform::MonitorId;
-    use yuki_platform_hyprland::FrameSource;
+    use yuki_platform::{FrameSource, MonitorId};
 
     let mut args = Args::parse();
+    #[cfg(target_os = "linux")]
     let backend = backend::detect()?;
+    #[cfg(target_os = "linux")]
     args.snow_line_offset
         .get_or_insert(if backend == backend::Backend::Hyprland {
             -2.0
         } else {
             0.0
         });
+    args.snow_line_offset.get_or_insert(0.0);
     anyhow::ensure!(
         (0.0..=89.0).contains(&args.repose_angle),
         "--repose-angle must be between 0 and 89"
@@ -96,25 +110,38 @@ fn main() -> anyhow::Result<()> {
         ))
     };
 
-    tracing::debug!(?backend, "selected desktop backend");
-    match backend {
-        #[cfg(feature = "hyprland")]
-        backend::Backend::Hyprland => {
-            yuki_platform_hyprland::run(flake_count, animate, mouse, new_snow)?
+    #[cfg(target_os = "linux")]
+    {
+        tracing::debug!(?backend, "selected desktop backend");
+        match backend {
+            #[cfg(feature = "hyprland")]
+            backend::Backend::Hyprland => {
+                yuki_platform_hyprland::run(flake_count, animate, mouse, new_snow)?
+            }
+            #[cfg(feature = "kde")]
+            backend::Backend::KdeWayland => {
+                yuki_platform_kde::run_wayland(flake_count, animate, mouse, new_snow)?
+            }
+            #[cfg(feature = "kde")]
+            backend::Backend::X11 => {
+                yuki_platform_kde::run_x11(flake_count, animate, mouse, new_snow)?
+            }
+            #[allow(unreachable_patterns)]
+            _ => anyhow::bail!("yuki was built without the {backend:?} backend"),
         }
-        #[cfg(feature = "kde")]
-        backend::Backend::KdeWayland => {
-            yuki_platform_kde::run_wayland(flake_count, animate, mouse, new_snow)?
-        }
-        #[cfg(feature = "kde")]
-        backend::Backend::X11 => yuki_platform_kde::run_x11(flake_count, animate, mouse, new_snow)?,
-        #[allow(unreachable_patterns)]
-        _ => anyhow::bail!("yuki was built without the {backend:?} backend"),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        tracing::debug!("selected macOS backend");
+        yuki_platform_macos::run(flake_count, animate, mouse, new_snow)?;
     }
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", any(feature = "hyprland", feature = "kde"))))]
+#[cfg(not(any(
+    all(target_os = "linux", any(feature = "hyprland", feature = "kde")),
+    all(target_os = "macos", feature = "macos"),
+)))]
 fn main() {
     Args::parse();
 }

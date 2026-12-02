@@ -8,8 +8,7 @@ use std::{
 use yuki_core::{
     BallPart, COLUMN_WIDTH, Config, Heightfield, PileConfig, Rect, STEPS_PER_SECOND, Surface, World,
 };
-use yuki_platform::{MonitorId, MonitorInfo, WindowId, WindowInfo};
-use yuki_platform_hyprland::{FrameSource, SnowPointer};
+use yuki_platform::{FrameSource, MonitorId, MonitorInfo, SnowPointer, WindowId, WindowInfo};
 use yuki_render::{FlakeInstance, Frame, PileInstance};
 
 use crate::{

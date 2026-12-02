@@ -47,8 +47,9 @@ use smithay_client_toolkit::{
 };
 use wayland_backend::client::{Backend, WaylandError};
 pub use windows::{HyprlandWindows, IpcError, OutputStatus};
+pub use yuki_platform::{FrameSource, SnowPointer};
 use yuki_platform::{MonitorId, MonitorInfo, OverlayHost, Rect, WindowInfo, WindowProvider};
-use yuki_render::{FlakeRenderer, Frame, Gpu};
+use yuki_render::{FlakeRenderer, Gpu};
 
 const SCALE_UNIT: u32 = 120;
 
@@ -78,27 +79,6 @@ pub enum Error {
     Ipc(#[from] IpcError),
     #[error("could not start Wayland window tracking")]
     Provider(#[source] Box<dyn std::error::Error + Send + Sync>),
-}
-
-#[derive(Clone, Copy)]
-pub enum SnowPointer {
-    Press,
-    Move,
-    Release,
-    Cancel,
-}
-
-pub trait FrameSource {
-    fn set_windows(
-        &mut self,
-        windows: &[WindowInfo],
-        monitor: Option<MonitorInfo>,
-        ground_inset: f32,
-    );
-    fn paused(&mut self);
-    fn pointer(&mut self, event: SnowPointer, pos: [f32; 2], time: u32);
-    fn snow_input(&self, rectangles: &mut Vec<[i32; 4]>);
-    fn frame(&mut self, size: (u32, u32)) -> Frame<'_>;
 }
 
 pub fn run(

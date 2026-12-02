@@ -1,7 +1,30 @@
 //! Shared interfaces for discovering windows and creating monitor overlays.
 
+use yuki_render::Frame;
+
 pub type WindowId = u64;
 pub type MonitorId = u64;
+
+#[derive(Clone, Copy)]
+pub enum SnowPointer {
+    Press,
+    Move,
+    Release,
+    Cancel,
+}
+
+pub trait FrameSource {
+    fn set_windows(
+        &mut self,
+        windows: &[WindowInfo],
+        monitor: Option<MonitorInfo>,
+        ground_inset: f32,
+    );
+    fn paused(&mut self);
+    fn pointer(&mut self, event: SnowPointer, pos: [f32; 2], time: u32);
+    fn snow_input(&self, rectangles: &mut Vec<[i32; 4]>);
+    fn frame(&mut self, size: (u32, u32)) -> Frame<'_>;
+}
 
 /// A rectangle in global desktop coordinates, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
