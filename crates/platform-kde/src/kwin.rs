@@ -7,7 +7,7 @@ use std::{
 
 use serde::Deserialize;
 use yuki_platform::{
-    MonitorId, MonitorInfo, Rect, WindowEvent, WindowInfo, WindowProvider, window_changes,
+    MonitorId, MonitorInfo, Rect, WakeFn, WindowEvent, WindowInfo, WindowProvider, window_changes,
 };
 use yuki_platform_hyprland::{Error as WaylandError, FrameSource, OutputStatus, WaylandWindows};
 use zbus::blocking::{Connection, Proxy, fdo::DBusProxy};
@@ -31,6 +31,7 @@ pub fn run(
     flake_count: u32,
     animate: bool,
     mouse_snowballs: bool,
+    on_wake: impl FnOnce(WakeFn),
     new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
 ) -> Result<(), WaylandError> {
     yuki_platform_hyprland::run_wayland(
@@ -38,6 +39,7 @@ pub fn run(
         animate,
         false,
         mouse_snowballs,
+        on_wake,
         |wake| {
             KWinWindows::connect(wake)
                 .map(|windows| Box::new(windows) as Box<dyn WaylandWindows>)

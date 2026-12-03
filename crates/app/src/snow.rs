@@ -2,18 +2,19 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     rc::Rc,
+    sync::Arc,
     time::Instant,
 };
 
 use yuki_core::{
-    BallPart, COLUMN_WIDTH, Config, Heightfield, PileConfig, Rect, STEPS_PER_SECOND, Surface, World,
+    BallPart, COLUMN_WIDTH, Config, Heightfield, Rect, STEPS_PER_SECOND, Surface, World,
 };
 use yuki_platform::{FrameSource, MonitorId, MonitorInfo, SnowPointer, WindowId, WindowInfo};
 use yuki_render::{FlakeInstance, Frame, PileInstance};
 
 use crate::{
-    Args,
-    config::WindowRules,
+    config::AppConfig,
+    ipc::Control,
     sound::{Cue, Sound},
 };
 
@@ -23,18 +24,20 @@ pub type ParkedPiles = Rc<RefCell<BTreeMap<WindowId, (MonitorId, Heightfield)>>>
 
 pub struct Snow {
     monitor: MonitorId,
-    count: u32,
+    seed: u64,
     width: u32,
     height: u32,
-    pile: PileConfig,
+    control: Arc<Control>,
+    config: AppConfig,
+    config_rev: u64,
+    clear_gen: u64,
     world: Option<World>,
     surfaces: Vec<Surface>,
     occluders: Vec<Surface>,
     ground_inset: f32,
-    rules: Rc<WindowRules>,
+    last_windows: Option<(Vec<WindowInfo>, Option<MonitorInfo>, f32)>,
     surfaces_changed: bool,
     parked: ParkedPiles,
-    snow_line_offset: f32,
     instances: Vec<FlakeInstance>,
     drag: Option<Drag>,
     sound: Sound,
@@ -91,43 +94,47 @@ impl Drag {
 impl Snow {
     pub fn new(
         monitor: MonitorId,
-        args: &Args,
-        rules: Rc<WindowRules>,
+        seed: u64,
+        debug: bool,
+        control: Arc<Control>,
         parked: ParkedPiles,
         sound: Sound,
     ) -> Self {
+        let mut config_rev = 0;
+        let mut clear_gen = 0;
+        let (_, synced) = control.sync(&mut config_rev, &mut clear_gen);
+        let config = synced.unwrap_or_else(|| control.config());
+        let active_flakes = config.active_flakes();
+        let sparkle_start = config.sparkles.then(Instant::now);
         Self {
             monitor,
-            count: args.flakes,
+            seed,
             width: 0,
             height: 0,
-            pile: PileConfig {
-                repose_angle: args.repose_angle,
-                max_depth: args.max_pile_depth,
-            },
+            control,
+            config,
+            config_rev,
+            clear_gen,
             world: None,
             surfaces: Vec::new(),
             occluders: Vec::new(),
             ground_inset: 0.0,
-            rules,
+            last_windows: None,
             surfaces_changed: false,
             parked,
-            snow_line_offset: args.snow_line_offset.unwrap_or_default(),
-            instances: Vec::with_capacity(args.flakes as usize),
+            instances: Vec::with_capacity(active_flakes as usize),
             drag: None,
             sound,
             piles: Vec::new(),
             profile: Vec::new(),
-            sparkle_start: (!args.no_sparkles).then(Instant::now),
+            sparkle_start,
             remainder: 0.0,
             last_frame: None,
-            fps: args.debug.then(|| (Instant::now(), 0)),
+            fps: debug.then(|| (Instant::now(), 0)),
         }
     }
-}
 
-impl FrameSource for Snow {
-    fn set_windows(
+    fn rebuild_surfaces(
         &mut self,
         windows: &[WindowInfo],
         monitor: Option<MonitorInfo>,
@@ -136,21 +143,22 @@ impl FrameSource for Snow {
         self.ground_inset = ground_inset;
         self.surfaces.clear();
         self.occluders.clear();
+        let offset = self.config.snow_line_offset.unwrap_or_default();
         if let Some(monitor) = monitor {
             for window in windows.iter().filter(|window| window.visible) {
                 let surface = Surface {
                     id: window.id,
                     rect: Rect {
                         x: (window.rect.x - monitor.rect.x) as f32,
-                        y: (window.rect.y - monitor.rect.y) as f32 + self.snow_line_offset,
+                        y: (window.rect.y - monitor.rect.y) as f32 + offset,
                         width: window.rect.width as f32,
-                        height: window.rect.height as f32 - self.snow_line_offset,
+                        height: window.rect.height as f32 - offset,
                     },
                     z_index: window.z_index,
                 };
                 if surface.rect.valid_ledge() {
                     self.occluders.push(surface);
-                    if window.monitor == monitor.id && self.rules.collects_snow(window) {
+                    if window.monitor == monitor.id && self.config.collects_snow(window) {
                         self.surfaces.push(surface);
                     }
                 }
@@ -176,6 +184,55 @@ impl FrameSource for Snow {
                 }
             }
         }
+    }
+
+    fn sync_control(&mut self) {
+        let (cleared, updated) = self.control.sync(&mut self.config_rev, &mut self.clear_gen);
+        if cleared {
+            self.parked
+                .borrow_mut()
+                .retain(|_, (owner, _)| *owner != self.monitor);
+            if let Some(world) = &mut self.world {
+                world.clear_piles();
+            }
+        }
+        if let Some(config) = updated {
+            let flakes = config.active_flakes();
+            let melt_rate = config.effective_melt_rate();
+            let pile = config.pile_config();
+            self.sparkle_start = config
+                .sparkles
+                .then(|| self.sparkle_start.unwrap_or_else(Instant::now));
+            if let Some(world) = &mut self.world {
+                world.set_wind(config.wind);
+                world.set_flake_count(flakes);
+                world.set_pile_config(pile);
+                world.set_piles(config.piles);
+                world.set_melt_rate(melt_rate);
+            }
+            self.config = config;
+            if let Some((windows, monitor, ground_inset)) = self.last_windows.take() {
+                self.rebuild_surfaces(&windows, monitor, ground_inset);
+                self.last_windows = Some((windows, monitor, ground_inset));
+            }
+        }
+    }
+}
+
+impl FrameSource for Snow {
+    fn set_windows(
+        &mut self,
+        windows: &[WindowInfo],
+        monitor: Option<MonitorInfo>,
+        ground_inset: f32,
+    ) {
+        self.last_windows = Some((windows.to_vec(), monitor, ground_inset));
+        self.rebuild_surfaces(windows, monitor, ground_inset);
+    }
+
+    fn active(&self, fullscreen: bool, locked: bool, idle_inhibited: bool) -> bool {
+        self.control
+            .active(self.monitor, fullscreen, locked, idle_inhibited)
     }
 
     fn paused(&mut self) {
@@ -262,19 +319,24 @@ impl FrameSource for Snow {
     fn frame(&mut self, size: (u32, u32)) -> Frame<'_> {
         self.width = size.0;
         self.height = size.1;
+        self.sync_control();
         let now = Instant::now();
         let elapsed = self
             .last_frame
             .replace(now)
             .map_or(0.0, |last| (now - last).as_secs_f64());
+        let config = &self.config;
         let world = self.world.get_or_insert_with(|| {
             World::new(
                 Config {
                     size,
-                    flake_count: self.count,
-                    pile: self.pile,
+                    flake_count: config.active_flakes(),
+                    wind: config.wind,
+                    piles: config.piles,
+                    melt_rate: config.effective_melt_rate(),
+                    pile: config.pile_config(),
                 },
-                self.monitor,
+                self.monitor ^ self.seed,
             )
         });
         world.resize(size);

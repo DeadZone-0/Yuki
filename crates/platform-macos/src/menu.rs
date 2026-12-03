@@ -11,6 +11,7 @@ use winit::event_loop::EventLoopProxy;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuEvent {
     Toggle,
+    Wake,
     Quit,
 }
 

@@ -30,7 +30,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 use yuki_platform::{
-    MonitorId, MonitorInfo, Rect, WindowEvent, WindowInfo, WindowProvider, window_changes,
+    MonitorId, MonitorInfo, Rect, WakeFn, WindowEvent, WindowInfo, WindowProvider, window_changes,
 };
 use yuki_platform_hyprland::{FrameSource, SnowPointer};
 use yuki_render::{FlakeRenderer, Gpu};
@@ -456,17 +456,28 @@ struct Host {
     started: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum UserEvent {
+    Quit,
+    Wake,
+}
+
 pub fn run(
     flake_count: u32,
     animate: bool,
     mouse_snowballs: bool,
+    on_wake: impl FnOnce(WakeFn),
     new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
 ) -> Result<(), Error> {
-    let mut builder = EventLoop::<()>::with_user_event();
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
     let event_loop = builder.with_x11().build()?;
     let proxy = event_loop.create_proxy();
+    let wake_proxy = proxy.clone();
+    on_wake(Arc::new(move || {
+        let _ = wake_proxy.send_event(UserEvent::Wake);
+    }));
     ctrlc::set_handler(move || {
-        let _ = proxy.send_event(());
+        let _ = proxy.send_event(UserEvent::Quit);
     })?;
     let mut host = Host {
         windows: X11Windows::connect()?,
@@ -630,7 +641,12 @@ impl Host {
             })
             .map(|window| window.monitor);
         for output in &mut self.outputs {
-            if !self.animate || !self.composited || focused == Some(output.monitor.id) {
+            if !self.animate
+                || !self.composited
+                || !output
+                    .snow
+                    .active(focused == Some(output.monitor.id), false, false)
+            {
                 if output.target.take().is_some() {
                     output.window = None;
                     output.snow.paused();
@@ -724,11 +740,20 @@ impl Host {
     }
 }
 
-impl ApplicationHandler<()> for Host {
+impl ApplicationHandler<UserEvent> for Host {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: ()) {
-        event_loop.exit();
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Quit => event_loop.exit(),
+            UserEvent::Wake => {
+                if self.error.is_none()
+                    && let Err(error) = self.tick(event_loop)
+                {
+                    self.fail(event_loop, error);
+                }
+            }
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

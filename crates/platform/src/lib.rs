@@ -1,9 +1,12 @@
 //! Shared interfaces for discovering windows and creating monitor overlays.
 
+use std::sync::Arc;
+
 use yuki_render::Frame;
 
 pub type WindowId = u64;
 pub type MonitorId = u64;
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Copy)]
 pub enum SnowPointer {
@@ -20,6 +23,9 @@ pub trait FrameSource {
         monitor: Option<MonitorInfo>,
         ground_inset: f32,
     );
+    fn active(&self, fullscreen: bool, locked: bool, idle_inhibited: bool) -> bool {
+        !fullscreen && !locked && !idle_inhibited
+    }
     fn paused(&mut self);
     fn pointer(&mut self, event: SnowPointer, pos: [f32; 2], time: u32);
     fn snow_input(&self, rectangles: &mut Vec<[i32; 4]>);

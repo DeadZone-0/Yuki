@@ -81,13 +81,17 @@ impl Clump {
     }
 
     pub(crate) fn detach(pos: [f32; 2], size: f32, window_speed: f32, mass: Mass) -> Self {
+        Self::lift(pos, size, [window_speed, 0.0], mass)
+    }
+
+    pub(crate) fn lift(pos: [f32; 2], size: f32, velocity: [f32; 2], mass: Mass) -> Self {
         Self {
             pos,
             previous_pos: pos,
             size,
             aspect: CLUMP_ASPECT,
             mass,
-            velocity: [window_speed, 0.0],
+            velocity,
             flight_time: 0.0,
             impact: None,
         }

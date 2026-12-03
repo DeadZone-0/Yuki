@@ -47,7 +47,7 @@ use smithay_client_toolkit::{
 };
 use wayland_backend::client::{Backend, WaylandError};
 pub use windows::{HyprlandWindows, IpcError, OutputStatus};
-pub use yuki_platform::{FrameSource, SnowPointer};
+pub use yuki_platform::{FrameSource, SnowPointer, WakeFn};
 use yuki_platform::{MonitorId, MonitorInfo, OverlayHost, Rect, WindowInfo, WindowProvider};
 use yuki_render::{FlakeRenderer, Gpu};
 
@@ -85,6 +85,7 @@ pub fn run(
     flake_count: u32,
     animate: bool,
     mouse_snowballs: bool,
+    on_wake: impl FnOnce(WakeFn),
     new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
 ) -> Result<(), Error> {
     run_wayland(
@@ -92,6 +93,7 @@ pub fn run(
         animate,
         true,
         mouse_snowballs,
+        on_wake,
         |wake| Ok(Box::new(HyprlandWindows::connect(wake)?)),
         new_snow,
     )
@@ -141,6 +143,7 @@ pub fn run_wayland(
     animate: bool,
     hyprland: bool,
     mouse_snowballs: bool,
+    on_wake: impl FnOnce(WakeFn),
     connect_windows: impl FnOnce(Box<dyn Fn() + Send + Sync>) -> Result<Box<dyn WaylandWindows>, Error>,
     new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
 ) -> Result<(), Error> {
@@ -150,6 +153,8 @@ pub fn run_wayland(
 
     let mut event_loop = EventLoop::try_new()?;
     let signal = event_loop.get_signal();
+    let wake_signal = signal.clone();
+    on_wake(std::sync::Arc::new(move || wake_signal.wakeup()));
     ctrlc::set_handler({
         let signal = signal.clone();
         move || {
@@ -435,13 +440,15 @@ impl WaylandHost {
                 overlay.window_revision = Some(self.windows.revision());
             }
         }
-        let paused = self.locked
-            || !self.windows.enabled()
-            || self.idle_inhibited
-            || self.windows.idle_inhibited();
+        let idle_inhibited = self.idle_inhibited || self.windows.idle_inhibited();
         for index in 0..self.overlays.len() {
             let overlay = &mut self.overlays[index];
-            if paused || overlay.fullscreen_focused || !self.animate {
+            let active = self.windows.enabled()
+                && self.animate
+                && overlay
+                    .snow
+                    .active(overlay.fullscreen_focused, self.locked, idle_inhibited);
+            if !active {
                 if overlay.layer.take().is_some() {
                     overlay.snow.paused();
                     tracing::debug!(output = ?overlay.output.id(), "paused snow");

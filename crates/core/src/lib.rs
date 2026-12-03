@@ -26,7 +26,23 @@ pub struct Config {
     /// Width and height in logical pixels.
     pub size: (u32, u32),
     pub flake_count: u32,
+    pub wind: f32,
+    pub piles: bool,
+    pub melt_rate: f32,
     pub pile: PileConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            size: (1, 1),
+            flake_count: 900,
+            wind: WIND,
+            piles: true,
+            melt_rate: 0.0,
+            pile: PileConfig::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -84,9 +100,60 @@ pub struct World {
     clumps: Vec<Clump>,
     pending_clumps: Vec<(f64, Clump)>,
     snowballs: Snowballs,
+    wind: f32,
+    piles: bool,
+    melt_rate: f32,
     slope: f32,
     max_depth: f32,
     pile_ticks: u8,
+}
+
+fn spawn_flake(
+    rng: &mut Pcg32,
+    layer_index: usize,
+    width: f32,
+    height: f32,
+    wind_base: f32,
+    time: f32,
+    noise_seed: u32,
+) -> (Flake, Motion) {
+    let (base_size, opacity, depth) = LAYERS[layer_index % LAYERS.len()];
+    let size = base_size * rng.random_range(0.8..1.2);
+    let flake = Flake {
+        pos: [rng.random::<f32>() * width, rng.random::<f32>() * height],
+        size,
+        opacity,
+        depth,
+    };
+    let settling_speed = flake.terminal_velocity() * rng.random_range(0.72..1.0);
+    let glide_strength = 18.0 * rng.random::<f32>().powi(2);
+    let glide_rate = rng.random_range(0.22..0.75);
+    let glide_phase = rng.random_range(0.0..2048.0);
+    let [wind_x, _] = airflow(flake.pos, wind_base, time, noise_seed);
+    let motion = Motion {
+        previous_pos: flake.pos,
+        velocity: [wind_x, settling_speed],
+        settling_speed,
+        glide_strength,
+        glide_rate,
+        glide_phase,
+    };
+    (flake, motion)
+}
+
+fn sanitize_pile(pile: PileConfig) -> (f32, f32) {
+    let defaults = PileConfig::default();
+    let angle = if pile.repose_angle.is_finite() {
+        pile.repose_angle.clamp(0.0, 89.0)
+    } else {
+        defaults.repose_angle
+    };
+    let max_depth = if pile.max_depth.is_finite() {
+        pile.max_depth.max(0.0)
+    } else {
+        defaults.max_depth
+    };
+    (angle.to_radians().tan(), max_depth)
 }
 
 impl World {
@@ -95,44 +162,27 @@ impl World {
         let (width, height) = (size.0 as f32, size.1 as f32);
         let mut rng = Pcg32::seed_from_u64(seed);
         let noise_seed = rng.random();
+        let wind = if config.wind.is_finite() {
+            config.wind
+        } else {
+            WIND
+        };
+        let melt_rate = if config.melt_rate.is_finite() {
+            config.melt_rate.max(0.0)
+        } else {
+            0.0
+        };
         let count = config.flake_count as usize;
         let mut flakes = Vec::with_capacity(count);
         let mut motion = Vec::with_capacity(count);
 
-        for &(size, opacity, depth) in LAYERS.iter().cycle().take(count) {
-            let flake = Flake {
-                pos: [rng.random::<f32>() * width, rng.random::<f32>() * height],
-                size: size * rng.random_range(0.8..1.2),
-                opacity,
-                depth,
-            };
-            let settling_speed = flake.terminal_velocity() * rng.random_range(0.72..1.0);
-            let glide_strength = 18.0 * rng.random::<f32>().powi(2);
-            let glide_rate = rng.random_range(0.22..0.75);
-            let glide_phase = rng.random_range(0.0..2048.0);
-            let [wind, _] = airflow(flake.pos, 0.0, noise_seed);
-            motion.push(Motion {
-                previous_pos: flake.pos,
-                velocity: [wind, settling_speed],
-                settling_speed,
-                glide_strength,
-                glide_rate,
-                glide_phase,
-            });
-            flakes.push(flake);
+        for idx in 0..count {
+            let (f, m) = spawn_flake(&mut rng, idx, width, height, wind, 0.0, noise_seed);
+            flakes.push(f);
+            motion.push(m);
         }
 
-        let defaults = PileConfig::default();
-        let angle = if config.pile.repose_angle.is_finite() {
-            config.pile.repose_angle.clamp(0.0, 89.0)
-        } else {
-            defaults.repose_angle
-        };
-        let max_depth = if config.pile.max_depth.is_finite() {
-            config.pile.max_depth.max(0.0)
-        } else {
-            defaults.max_depth
-        };
+        let (slope, max_depth) = sanitize_pile(config.pile);
 
         Self {
             size,
@@ -147,9 +197,73 @@ impl World {
             clumps: Vec::new(),
             pending_clumps: Vec::new(),
             snowballs: Snowballs::default(),
-            slope: angle.to_radians().tan(),
+            wind,
+            piles: config.piles,
+            melt_rate,
+            slope,
             max_depth,
             pile_ticks: 0,
+        }
+    }
+
+    pub fn set_wind(&mut self, wind: f32) {
+        if wind.is_finite() {
+            self.wind = wind;
+        }
+    }
+
+    pub fn set_melt_rate(&mut self, rate: f32) {
+        self.melt_rate = if rate.is_finite() { rate.max(0.0) } else { 0.0 };
+    }
+
+    pub fn set_flake_count(&mut self, count: u32) {
+        let target = count as usize;
+        let current = self.flakes.len();
+        if target < current {
+            self.flakes.truncate(target);
+            self.motion.truncate(target);
+        } else if target > current {
+            let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+            let time = self.time as f32;
+            let wind = self.wind + gust_velocity(self.wind, time, self.noise_seed);
+            self.flakes.reserve(target - current);
+            self.motion.reserve(target - current);
+            for idx in current..target {
+                let (f, m) = spawn_flake(
+                    &mut self.rng,
+                    idx,
+                    width,
+                    height,
+                    wind,
+                    time,
+                    self.noise_seed,
+                );
+                self.flakes.push(f);
+                self.motion.push(m);
+            }
+        }
+    }
+
+    pub fn set_pile_config(&mut self, pile: PileConfig) {
+        let (slope, max_depth) = sanitize_pile(pile);
+        self.slope = slope;
+        if (self.max_depth - max_depth).abs() > f32::EPSILON {
+            self.max_depth = max_depth;
+            self.ground.set_max_depth(max_depth);
+            for field in &mut self.heightfields {
+                field.set_max_depth(max_depth);
+            }
+        }
+    }
+
+    pub fn set_piles(&mut self, enabled: bool) {
+        self.piles = enabled;
+        if !enabled {
+            self.ground.clear();
+            for field in &mut self.heightfields {
+                field.clear();
+            }
+            self.pending_clumps.clear();
         }
     }
 
@@ -268,19 +382,40 @@ impl World {
         }
     }
 
-    pub fn close_pile(&mut self, mut field: Heightfield) {
-        let first = self.clumps.len();
-        field.release(1.0, &mut self.clumps);
-        let released = &mut self.clumps[first..];
+    fn scatter_pile(
+        field: &mut Heightfield,
+        time: f64,
+        clumps: &mut Vec<Clump>,
+        pending_clumps: &mut Vec<(f64, Clump)>,
+    ) {
+        let first = clumps.len();
+        field.release(1.0, clumps);
+        let released = &mut clumps[first..];
         // Shuffle the release order so the fall travels across the whole ledge.
         released.shuffle(&mut Pcg32::seed_from_u64(field.surface.id));
         let interval = CLOSE_RELEASE_TIME / released.len().saturating_sub(1).max(1) as f64;
-        self.pending_clumps.extend(
-            self.clumps
+        pending_clumps.extend(
+            clumps
                 .drain(first..)
                 .enumerate()
-                .map(|(index, grain)| (self.time + index as f64 * interval, grain)),
+                .map(|(index, grain)| (time + index as f64 * interval, grain)),
         );
+    }
+
+    pub fn close_pile(&mut self, mut field: Heightfield) {
+        Self::scatter_pile(
+            &mut field,
+            self.time,
+            &mut self.clumps,
+            &mut self.pending_clumps,
+        );
+    }
+
+    pub fn clear_piles(&mut self) {
+        self.ground.release(1.0, &mut self.clumps);
+        for field in &mut self.heightfields {
+            Self::scatter_pile(field, self.time, &mut self.clumps, &mut self.pending_clumps);
+        }
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -325,13 +460,15 @@ impl World {
                 .map(|(_, grain)| grain),
         );
         let time = self.time as f32;
+        let gust = gust_velocity(self.wind, time, self.noise_seed);
+        let wind_base = self.wind + gust;
         let (width, height) = (self.size.0 as f32, self.size.1 as f32);
         let ground_y = self.ground.surface().rect.y;
 
         for (flake, motion) in self.flakes.iter_mut().zip(&mut self.motion) {
             motion.previous_pos = flake.pos;
             let [x, y] = flake.pos;
-            let [wind_x, wind_y] = airflow(flake.pos, time, self.noise_seed);
+            let [wind_x, wind_y] = airflow(flake.pos, wind_base, time, self.noise_seed);
             let glide = noise::drift(
                 time * motion.glide_rate + motion.glide_phase,
                 self.noise_seed,
@@ -348,16 +485,17 @@ impl World {
             let start = [x, y + radius];
             let end = [flake.pos[0], flake.pos[1] + radius];
             let mass = flake_mass(flake.size);
-            let landed = land(
-                self.heightfields
-                    .iter_mut()
-                    .chain(std::iter::once(&mut self.ground)),
-                start,
-                end,
-                mass,
-            );
+            let landed = self.piles
+                && land(
+                    self.heightfields
+                        .iter_mut()
+                        .chain(std::iter::once(&mut self.ground)),
+                    start,
+                    end,
+                    mass,
+                );
             let at_bottom = end[1] >= ground_y && (0.0..width).contains(&end[0]);
-            if !landed && at_bottom {
+            if self.piles && !landed && at_bottom {
                 self.ground.deposit((end[0] / COLUMN_WIDTH) as usize, mass);
             }
             if landed
@@ -371,7 +509,7 @@ impl World {
                     self.rng.random_range(-MARGIN..-radius),
                 ];
                 motion.previous_pos = flake.pos;
-                let [wind_x, wind_y] = airflow(flake.pos, time, self.noise_seed);
+                let [wind_x, wind_y] = airflow(flake.pos, wind_base, time, self.noise_seed);
                 motion.velocity = [
                     wind_x + glide,
                     (motion.settling_speed + wind_y).clamp(0.0, flake.terminal_velocity()),
@@ -381,14 +519,21 @@ impl World {
 
         let fields = &mut self.heightfields;
         let ground = &mut self.ground;
+        let collect_piles = self.piles;
         self.clumps.retain_mut(|clump| {
             let start = [clump.pos[0], clump.pos[1] + clump.vertical_radius()];
-            let wind = airflow(clump.pos, time, self.noise_seed);
+            let wind = airflow(clump.pos, wind_base, time, self.noise_seed);
             if !clump.step(dt, wind) {
                 return false;
             }
             if clump.settling() {
                 return true;
+            }
+
+            if !collect_piles {
+                return clump.pos[1] - clump.vertical_radius() < height
+                    && clump.pos[0] >= -MARGIN
+                    && clump.pos[0] <= width + MARGIN;
             }
 
             let radius = clump.vertical_radius();
@@ -417,17 +562,19 @@ impl World {
             true
         });
 
-        // Relax every fourth tick to limit pile work.
+        // Melt, blow, and relax every fourth tick to limit pile work.
         self.pile_ticks = (self.pile_ticks + 1) % 4;
         if self.pile_ticks == 0 {
-            self.ground.relax(self.slope);
+            let step_dt = dt * 4.0;
+            for field in std::iter::once(ground).chain(fields.iter_mut()) {
+                field.melt(self.melt_rate, step_dt);
+                field.blow(gust, time, step_dt, &mut self.clumps);
+                field.relax(self.slope);
+            }
         }
         for field in fields.iter_mut() {
             let window_speed = field.horizontal_speed(dt);
             field.slosh(dt);
-            if self.pile_ticks == 0 {
-                field.relax(self.slope);
-            }
             field.shed_edges(self.slope, dt, window_speed, &mut self.clumps);
         }
         self.snowballs
@@ -435,7 +582,22 @@ impl World {
     }
 }
 
-fn airflow([x, y]: [f32; 2], time: f32, seed: u32) -> [f32; 2] {
+fn gust_velocity(wind: f32, time: f32, seed: u32) -> f32 {
+    let wave = noise::drift(time * 0.14, seed ^ 0x517c_c1b7);
+    let excess = (wave.abs() - 0.58) / 0.42;
+    if excess <= 0.0 {
+        return 0.0;
+    }
+    let pulse = excess * excess * (3.0 - 2.0 * excess);
+    let sign = if wind.abs() >= 1.0 {
+        wind.signum()
+    } else {
+        wave.signum()
+    };
+    sign * pulse * (55.0 + wind.abs() * 0.8)
+}
+
+fn airflow([x, y]: [f32; 2], wind_base: f32, time: f32, seed: u32) -> [f32; 2] {
     let [broad_x, broad_y] = noise::curl(x / 180.0 - time * 0.045, y / 180.0, seed);
     let [eddy_x, eddy_y] = noise::curl(
         x / 68.0 + time * 0.055,
@@ -443,7 +605,7 @@ fn airflow([x, y]: [f32; 2], time: f32, seed: u32) -> [f32; 2] {
         seed ^ 0xcc9e_2d51,
     );
     [
-        WIND + 15.0 * broad_x + 4.0 * eddy_x,
+        wind_base + 15.0 * broad_x + 4.0 * eddy_x,
         3.5 * broad_y + 1.5 * eddy_y,
     ]
 }
@@ -500,7 +662,7 @@ mod tests {
             Config {
                 size,
                 flake_count,
-                pile: PileConfig::default(),
+                ..Config::default()
             },
             17,
         )
@@ -755,6 +917,7 @@ mod tests {
                     max_depth: 40.0,
                     ..PileConfig::default()
                 },
+                ..Config::default()
             },
             17,
         );
@@ -882,11 +1045,68 @@ mod tests {
 
     #[test]
     fn nearby_flakes_sample_a_smooth_shared_gust() {
-        let [x, y] = airflow([240.0, 170.0], 1.0, 17);
-        let [neighbor_x, neighbor_y] = airflow([244.0, 174.0], 1.0, 17);
-        let [next_x, next_y] = airflow([240.0, 170.0], 1.0 + DT, 17);
+        let [x, y] = airflow([240.0, 170.0], WIND, 1.0, 17);
+        let [neighbor_x, neighbor_y] = airflow([244.0, 174.0], WIND, 1.0, 17);
+        let [next_x, next_y] = airflow([240.0, 170.0], WIND, 1.0 + DT, 17);
         assert!((neighbor_x - x).abs() < 3.0 && (neighbor_y - y).abs() < 1.0);
         assert!((next_x - x).abs() < 0.1 && (next_y - y).abs() < 0.1);
+    }
+
+    #[test]
+    fn melting_decays_pile_height_according_to_rate() {
+        let mut slow = world((100, 100), 0);
+        slow.set_melt_rate(0.2);
+        slow.ground.deposit(20, mass(40.0));
+        let mut fast = world((100, 100), 0);
+        fast.set_melt_rate(1.0);
+        fast.ground.deposit(20, mass(40.0));
+        let initial = slow.ground().total_mass();
+        for _ in 0..240 {
+            slow.step(DT);
+            fast.step(DT);
+        }
+        assert!(slow.ground().total_mass() < initial);
+        assert!(fast.ground().total_mass() < slow.ground().total_mass());
+    }
+
+    #[test]
+    fn gust_blows_pile_mass_downwind_and_lifts_flurries() {
+        let mut world = world((200, 200), 0);
+        world.set_surfaces(&[Surface {
+            id: 1,
+            rect: Rect {
+                x: 20.0,
+                y: 80.0,
+                width: 120.0,
+                height: 40.0,
+            },
+            z_index: 0,
+        }]);
+        for col in 10..40 {
+            world.heightfields[0].deposit(col, mass(16.0));
+        }
+        let before = world.heightfields[0].total_mass();
+        let mut grains = Vec::new();
+        for step in 0..60 {
+            world.heightfields[0].blow(70.0, step as f32 * DT, DT, &mut grains);
+        }
+        assert!(!grains.is_empty());
+        assert_eq!(
+            world.heightfields[0].total_mass() + grains.iter().map(|g| g.mass).sum::<Mass>(),
+            before
+        );
+    }
+
+    #[test]
+    fn clear_piles_releases_all_piles_into_falling_clumps() {
+        let mut world = world((200, 200), 0);
+        world.set_surfaces(&[surface(1, 20.0, 50.0, 0)]);
+        world.heightfields[0].deposit(2, mass(10.0));
+        world.ground.deposit(10, mass(10.0));
+        world.clear_piles();
+        assert_eq!(world.heightfields()[0].total_mass(), 0);
+        assert_eq!(world.ground().total_mass(), 0);
+        assert!(!world.clumps().is_empty() || !world.pending_clumps.is_empty());
     }
 
     #[test]

@@ -12,6 +12,8 @@ macos = ["dep:yuki-platform-macos"]
 [dependencies]
 anyhow = { version = "1" }
 clap = { version = "4", features = ["derive"] }
+dirs = "6"
+notify = "8"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 tracing = { version = "0.1" }

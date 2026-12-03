@@ -29,7 +29,7 @@ mod host {
         },
         window::{Window, WindowId},
     };
-    use yuki_platform::{FrameSource, MonitorId};
+    use yuki_platform::{FrameSource, MonitorId, WakeFn};
     use yuki_render::{FlakeRenderer, Gpu};
 
     use crate::{
@@ -96,6 +96,7 @@ mod host {
         flake_count: u32,
         animate: bool,
         _mouse_snowballs: bool,
+        on_wake: impl FnOnce(WakeFn),
         new_snow: impl Fn(MonitorId) -> Box<dyn FrameSource> + 'static,
     ) -> Result<(), Error> {
         let mut builder = EventLoop::<MenuEvent>::with_user_event();
@@ -104,6 +105,10 @@ mod host {
             .with_default_menu(false);
         let event_loop = builder.build()?;
         let proxy = event_loop.create_proxy();
+        let wake_proxy = proxy.clone();
+        on_wake(Arc::new(move || {
+            let _ = wake_proxy.send_event(MenuEvent::Wake);
+        }));
         let now = Instant::now();
 
         let mut host = Host {
@@ -310,7 +315,11 @@ mod host {
             for idx in 0..self.outputs.len() {
                 let fullscreen =
                     fullscreen_on_display(&self.windows.windows, self.outputs[idx].display.info.id);
-                let active = self.enabled && self.animate && !self.screen_locked && !fullscreen;
+                let active = self.enabled
+                    && self.animate
+                    && self.outputs[idx]
+                        .snow
+                        .active(fullscreen, self.screen_locked, false);
                 if !active {
                     let output = &mut self.outputs[idx];
                     if output.visible {
@@ -418,6 +427,11 @@ mod host {
                     if let Some(menu) = &self.status_menu {
                         menu.set_enabled(self.enabled);
                     }
+                    if let Err(error) = self.tick(event_loop) {
+                        self.fail(event_loop, error);
+                    }
+                }
+                MenuEvent::Wake => {
                     if let Err(error) = self.tick(event_loop) {
                         self.fail(event_loop, error);
                     }

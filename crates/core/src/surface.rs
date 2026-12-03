@@ -227,6 +227,97 @@ impl Heightfield {
         }
     }
 
+    pub(crate) fn set_max_depth(&mut self, max_depth: f32) {
+        if (self.max_depth - max_depth).abs() <= f32::EPSILON {
+            return;
+        }
+        self.max_depth = max_depth;
+        self.update_capacity();
+        self.max_height = 0.0;
+        for column in 0..self.mass.len() {
+            self.write_mass(column, self.mass[column].min(self.capacity(column)));
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.mass.fill(0);
+        self.heights.fill(0.0);
+        self.impact_overflow = [0; 2];
+        self.slide_direction.fill(0);
+        self.edge_sliding = [false; 2];
+        self.max_height = 0.0;
+    }
+
+    pub(crate) fn melt(&mut self, rate: f32, dt: f32) {
+        if rate <= 0.0 || !rate.is_finite() || self.max_height == 0.0 {
+            return;
+        }
+        let step = f64::from(rate) * f64::from(dt);
+        self.max_height = 0.0;
+        for column in 0..self.mass.len() {
+            let stored = self.mass[column];
+            if stored == 0 {
+                continue;
+            }
+            let loss = mass(step * f64::from(self.column_width(column))).max(1);
+            self.write_mass(column, stored.saturating_sub(loss));
+        }
+    }
+
+    pub(crate) fn blow(&mut self, gust: f32, time: f32, dt: f32, grains: &mut Vec<Clump>) {
+        if gust.abs() < 12.0 || self.max_height < 0.8 || self.mass.len() < 2 {
+            return;
+        }
+        let strength = ((gust.abs() - 12.0) / 70.0).clamp(0.0, 1.0);
+        let dir_sign = if gust >= 0.0 { 1.0 } else { -1.0 };
+        let seed = self.surface.id as u32 ^ 0x9e37_79b9;
+        let Rect { x, y, .. } = self.surface.rect;
+
+        // Walk upwind so shifted snow moves one column per tick.
+        for step in 0..self.mass.len() - 1 {
+            let from = if gust >= 0.0 {
+                self.mass.len() - 2 - step
+            } else {
+                step + 1
+            };
+            let to = if gust >= 0.0 { from + 1 } else { from - 1 };
+            let height = self.heights[from];
+            if height < 0.8 {
+                continue;
+            }
+            let local_x = from as f32 * COLUMN_WIDTH + self.column_width(from) * 0.5;
+            if !self.visible.iter().any(|range| range.contains(&local_x)) {
+                continue;
+            }
+            let wave =
+                0.5 + 0.5 * crate::noise::drift(from as f32 * 0.35 - time * 1.8 * dir_sign, seed);
+            let fraction = (f64::from(strength * wave * dt) * 1.4).min(0.35);
+            let moved = ((self.mass[from] as f64 * fraction) as Mass)
+                .min(self.capacity(to).saturating_sub(self.mass[to]));
+            if moved > 0 {
+                self.write_mass(from, self.mass[from] - moved);
+                self.write_mass(to, self.mass[to] + moved);
+            }
+
+            if self.heights[from] > 3.5
+                && grains.len() < 160
+                && crate::noise::drift(from as f32 * 1.7 + time * 3.1, seed ^ 0x51a7) > 0.88
+            {
+                let lifted = mass(0.55).min(self.mass[from]);
+                if lifted > 0 {
+                    self.write_mass(from, self.mass[from] - lifted);
+                    grains.push(Clump::lift(
+                        [x + local_x, y - self.heights[from] - 1.5],
+                        1.7,
+                        [gust * 0.75, -24.0 * strength],
+                        lifted,
+                    ));
+                }
+            }
+        }
+        self.max_height = self.heights.iter().copied().fold(0.0, f32::max);
+    }
+
     pub(crate) fn slosh(&mut self, dt: f32) {
         if self.slosh_offset.abs() + self.slosh_speed.abs() < 0.01 {
             return;
