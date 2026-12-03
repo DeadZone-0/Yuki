@@ -13,7 +13,7 @@ Desktop snow overlay written in Rust for Linux and macOS *(win too soon if i fig
 Flakes drift around open windows, pile along top borders and the bottom edge of your monitor, shift in wind gusts or dragged windows, sparkle, and let you scoop and flick snowballs.
 
 **ITSSS CHRISTMASSS TIMEEEE**
-
+<img src="./assets/yuki-footer.svg" alt="" width="100%" />
 </div>
 
 ---
@@ -47,7 +47,7 @@ yuki toggle          # pause or resume snowfall
 yuki intensity 0.5   # multiply flake count live (until next config reload)
 yuki clear           # release all piles in a falling animation
 ```
-
+<img src="./assets/yuki-footer.svg" alt="" width="100%" />
 ## Configuration
 
 Config reloads live when you save `$XDG_CONFIG_HOME/yuki/config.toml` (`~/.config/yuki/config.toml` on Linux) or `~/Library/Application Support/yuki/config.toml` on macOS. Defaults apply to any omitted key:
@@ -84,7 +84,7 @@ Notes on specific keys:
 - `melting` is off by default; turning it on wears settled piles down slowly over time at `melt_rate`.
 - `ignore_classes` and `min_window_width` / `min_window_height` prevent snow from collecting on small popups or matching apps while keeping them as foreground occluders so flakes fall behind them.
 - `snow_line_offset` shifts where snow settles relative to the window top in pixels (positive moves down).
-
+<img src="./assets/yuki-footer.svg" alt="" width="100%" />
 ## CLI options
 
 Flags override `config.toml` for the current run:
