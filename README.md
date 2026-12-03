@@ -33,7 +33,9 @@ Left-click and hold on accumulated snow to pack a snowball, then drag and releas
 ## Platform notes
 
  **Hyprland & KDE Plasma 6 (Wayland)** - Uses layer-shell overlays and compositor events for window bounds, workspace changes, fullscreen detection, lock state, and idle inhibition. 
+ 
  **X11** - Requires a running compositor for transparency and overlays, and pauses on monitors with a focused fullscreen window. 
+ 
  **macOS** - Adds a menu bar icon to toggle snow or quit and isolates piles per Space. Screen Recording permission isn't needed for window bounds, though window owner classes stay empty unless macOS grants it. *(idk a shi about mac cuz i dont have i made it based on the documentation i found online so any bug pls report in issues)* 
 
 ## Commands
