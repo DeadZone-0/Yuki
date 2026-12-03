@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 48" width="860" height="48">
+  <defs>
+    <radialGradient id="flake-soft" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="52%" stop-color="#e2e8f0" stop-opacity="0.8" />
+      <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="f-bank-back" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#cbd5e1" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#94a3b8" stop-opacity="0.65" />
+    </linearGradient>
+    <linearGradient id="f-bank-front" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="68%" stop-color="#e2e8f0" />
+      <stop offset="100%" stop-color="#cbd5e1" />
+    </linearGradient>
+    <clipPath id="f-clip">
+      <rect x="0.5" y="0.5" width="859" height="47" rx="8" />
+    </clipPath>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="859" height="47" rx="8" fill="#0d1117" stroke="#1c222b" stroke-width="1" />
+
+  <g clip-path="url(#f-clip)">
+    <g>
+      <circle cx="-21.8" cy="5.4" r="1.34" fill="url(#flake-soft)" opacity="0.78">
+        <animate attributeName="cy" from="-10" to="52" dur="3.63s" begin="-0.90s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="-34.7;-17.1;-20.3;-0.7;1.9" dur="3.63s" begin="-0.90s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="43.8" cy="20.3" r="1.75" fill="url(#flake-soft)" opacity="0.61">
+        <animate attributeName="cy" from="-10" to="52" dur="5.45s" begin="-2.67s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="21.6;26.1;49.3;52.9;67.5" dur="5.45s" begin="-2.67s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="102.7" cy="32.3" r="1.55" fill="url(#flake-soft)" opacity="0.48">
+        <animate attributeName="cy" from="-10" to="52" dur="4.13s" begin="-2.82s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="75.7;100.2;93.3;120.7;122.9" dur="4.13s" begin="-2.82s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="138.8" cy="38.0" r="2.24" fill="url(#flake-soft)" opacity="0.63">
+        <animate attributeName="cy" from="-10" to="52" dur="4.47s" begin="-3.46s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="104.2;106.9;129.3;130.9;144.7" dur="4.47s" begin="-3.46s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="167.8" cy="23.1" r="1.34" fill="url(#flake-soft)" opacity="0.63">
+        <animate attributeName="cy" from="-10" to="52" dur="5.57s" begin="-2.98s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="140.3;164.1;162.3;188.7;193.7" dur="5.57s" begin="-2.98s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="268.0" cy="47.1" r="1.53" fill="url(#flake-soft)" opacity="0.48">
+        <animate attributeName="cy" from="-10" to="52" dur="3.72s" begin="-3.42s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="219.2;221.5;251.2;251.9;269.8" dur="3.72s" begin="-3.42s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="269.2" cy="-7.7" r="2.23" fill="url(#flake-soft)" opacity="0.41">
+        <animate attributeName="cy" from="-10" to="52" dur="4.78s" begin="-0.18s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="266.4;289.3;281.6;307.4;308.7" dur="4.78s" begin="-0.18s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="291.6" cy="9.2" r="1.61" fill="url(#flake-soft)" opacity="0.40">
+        <animate attributeName="cy" from="-10" to="52" dur="3.41s" begin="-1.06s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="283.7;283.7;309.1;307.5;322.3" dur="3.41s" begin="-1.06s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="348.4" cy="3.1" r="2.04" fill="url(#flake-soft)" opacity="0.53">
+        <animate attributeName="cy" from="-10" to="52" dur="3.33s" begin="-0.70s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="334.7;356.7;349.2;374.0;375.2" dur="3.33s" begin="-0.70s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="388.8" cy="-1.9" r="1.93" fill="url(#flake-soft)" opacity="0.83">
+        <animate attributeName="cy" from="-10" to="52" dur="5.41s" begin="-0.71s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="386.7;386.4;416.8;414.6;432.3" dur="5.41s" begin="-0.71s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="449.3" cy="-1.1" r="1.59" fill="url(#flake-soft)" opacity="0.49">
+        <animate attributeName="cy" from="-10" to="52" dur="3.43s" begin="-0.49s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="442.1;457.0;456.6;473.2;476.7" dur="3.43s" begin="-0.49s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="507.6" cy="39.5" r="1.77" fill="url(#flake-soft)" opacity="0.82">
+        <animate attributeName="cy" from="-10" to="52" dur="5.05s" begin="-4.03s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="475.9;471.7;499.9;493.6;508.9" dur="5.05s" begin="-4.03s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="541.1" cy="26.3" r="1.19" fill="url(#flake-soft)" opacity="0.42">
+        <animate attributeName="cy" from="-10" to="52" dur="3.89s" begin="-2.28s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="522.2;539.7;536.0;555.5;557.8" dur="3.89s" begin="-2.28s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="605.4" cy="13.0" r="1.58" fill="url(#flake-soft)" opacity="0.45">
+        <animate attributeName="cy" from="-10" to="52" dur="4.19s" begin="-1.56s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="590.1;590.0;624.9;622.7;643.0" dur="4.19s" begin="-1.56s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="651.7" cy="9.3" r="1.58" fill="url(#flake-soft)" opacity="0.73">
+        <animate attributeName="cy" from="-10" to="52" dur="4.27s" begin="-1.33s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="633.8;653.3;653.9;675.5;680.8" dur="4.27s" begin="-1.33s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="718.6" cy="40.2" r="1.96" fill="url(#flake-soft)" opacity="0.74">
+        <animate attributeName="cy" from="-10" to="52" dur="3.72s" begin="-3.01s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="685.8;687.3;709.0;709.3;722.3" dur="3.72s" begin="-3.01s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="769.0" cy="49.8" r="1.20" fill="url(#flake-soft)" opacity="0.53">
+        <animate attributeName="cy" from="-10" to="52" dur="4.25s" begin="-4.10s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="728.8;752.7;743.9;770.9;771.9" dur="4.25s" begin="-4.10s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="830.7" cy="47.6" r="2.05" fill="url(#flake-soft)" opacity="0.53">
+        <animate attributeName="cy" from="-10" to="52" dur="4.48s" begin="-4.17s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="779.8;784.4;812.1;815.5;832.7" dur="4.48s" begin="-4.17s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="853.0" cy="32.1" r="1.83" fill="url(#flake-soft)" opacity="0.70">
+        <animate attributeName="cy" from="-10" to="52" dur="3.88s" begin="-2.63s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="819.7;844.6;842.6;870.3;875.4" dur="3.88s" begin="-2.63s" repeatCount="indefinite" />
+      </circle>
+      <circle cx="871.0" cy="11.4" r="1.56" fill="url(#flake-soft)" opacity="0.73">
+        <animate attributeName="cy" from="-10" to="52" dur="5.33s" begin="-1.84s" repeatCount="indefinite" />
+        <animate attributeName="cx" values="859.5;857.9;892.0;888.1;907.6" dur="5.33s" begin="-1.84s" repeatCount="indefinite" />
+      </circle>
+    </g>
+
+    <path d="M 0,34 C 165,26 320,37 485,29 C 635,23 755,34 860,28 L 860,48 L 0,48 Z" fill="url(#f-bank-back)">
+      <animate attributeName="d" values="M 0,34 C 165,26 320,37 485,29 C 635,23 755,34 860,28 L 860,48 L 0,48 Z; M 0,33 C 175,28 330,35 495,28 C 645,25 765,32 860,29 L 860,48 L 0,48 Z; M 0,34 C 165,26 320,37 485,29 C 635,23 755,34 860,28 L 860,48 L 0,48 Z" dur="11s" repeatCount="indefinite" />
+    </path>
+    <path d="M 0,38 C 180,31 335,40 505,33 C 660,27 770,37 860,33 L 860,48 L 0,48 Z" fill="url(#f-bank-front)">
+      <animate attributeName="d" values="M 0,38 C 180,31 335,40 505,33 C 660,27 770,37 860,33 L 860,48 L 0,48 Z; M 0,37 C 190,33 345,38 515,32 C 670,29 780,36 860,34 L 860,48 L 0,48 Z; M 0,38 C 180,31 335,40 505,33 C 660,27 770,37 860,33 L 860,48 L 0,48 Z" dur="9.5s" repeatCount="indefinite" />
+    </path>
+
+    <g>
+
+      <g transform="translate(195.0,35.5)">
+        <path d="M 0,-3.40 Q 0,-0.75 3.40,0 Q 0.75,0 0,3.40 Q 0,0.75 -3.40,0 Q -0.75,0 0,-3.40 Z" fill="#ffffff" opacity="0">
+          <animate attributeName="opacity" values="0;0;0.95;0;0" keyTimes="0;0.38;0.5;0.62;1" dur="4.1s" begin="-0.7s" repeatCount="indefinite" />
+          <animateTransform attributeName="transform" type="scale" values="0.25;0.25;1.15;0.25;0.25" keyTimes="0;0.38;0.5;0.62;1" dur="4.1s" begin="-0.7s" repeatCount="indefinite" />
+        </path>
+      </g>
+      <g transform="translate(465.0,33.5)">
+        <path d="M 0,-3.60 Q 0,-0.79 3.60,0 Q 0.79,0 0,3.60 Q 0,0.79 -3.60,0 Q -0.79,0 0,-3.60 Z" fill="#ffffff" opacity="0">
+          <animate attributeName="opacity" values="0;0;0.95;0;0" keyTimes="0;0.38;0.5;0.62;1" dur="3.7s" begin="-2.0s" repeatCount="indefinite" />
+          <animateTransform attributeName="transform" type="scale" values="0.25;0.25;1.15;0.25;0.25" keyTimes="0;0.38;0.5;0.62;1" dur="3.7s" begin="-2.0s" repeatCount="indefinite" />
+        </path>
+      </g>
+      <g transform="translate(710.0,35.0)">
+        <path d="M 0,-3.30 Q 0,-0.73 3.30,0 Q 0.73,0 0,3.30 Q 0,0.73 -3.30,0 Q -0.73,0 0,-3.30 Z" fill="#ffffff" opacity="0">
+          <animate attributeName="opacity" values="0;0;0.95;0;0" keyTimes="0;0.38;0.5;0.62;1" dur="4.5s" begin="-1.2s" repeatCount="indefinite" />
+          <animateTransform attributeName="transform" type="scale" values="0.25;0.25;1.15;0.25;0.25" keyTimes="0;0.38;0.5;0.62;1" dur="4.5s" begin="-1.2s" repeatCount="indefinite" />
+        </path>
+      </g>
+    </g>
+  </g>
+</svg>
