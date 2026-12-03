@@ -90,18 +90,31 @@ Notes on specific keys:
 Flags override `config.toml` for the current run:
 
  `--flakes <N>` - Flake count per monitor (`0..=100000`)
+ 
  `--intensity <VALUE>` - Flake count multiplier 
+ 
  `--wind <SPEED>`-  Base wind in logical px/s (allows negative values) 
+ 
  `--repose-angle <DEG>` - Max settled slope before sliding (`0..=89`) 
+ 
  `--max-pile-depth <PX>` - Max pile thickness in logical pixels 
+ 
  `--snow-line-offset <PX>`  Vertical resting offset on windows (allows negative values) 
+ 
  `--no-sparkles` - Turn off glints
+ 
  `--no-piles` - Turn off window and screen-bottom accumulation 
+ 
  `--no-mouse` - Make piles click-through (disables snowballs)
+ 
  `--no-sound` - Mute sound effects 
+ 
  `--seed <U64>` - Seed for reproducible runs 
+ 
  `--config <PATH>` - Watch and load an alternate TOML file 
+ 
  `--debug` - Log frame rate 
+
 
 ## Hyprland
 
