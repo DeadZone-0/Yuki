@@ -28,7 +28,7 @@ impl Default for PauseRules {
         Self {
             fullscreen: true,
             locked: true,
-            idle_inhibited: true,
+            idle_inhibited: false,
         }
     }
 }
