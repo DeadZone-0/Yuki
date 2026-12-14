@@ -75,7 +75,9 @@ min_window_height = 72.0
 [pause]
 fullscreen = true
 locked = true
-idle_inhibited = true
+# Snow stays active when apps inhibit idle by default.
+idle_inhibited = false
+
 ```
 
 Notes on specific keys:
