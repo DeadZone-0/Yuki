@@ -300,9 +300,10 @@ impl OverlayHost for WaylandHost {
             .outputs
             .outputs()
             .find(|output| {
-                self.outputs
-                    .info(output)
-                    .is_some_and(|info| u64::from(info.id) == monitor.id)
+                self.outputs.info(output).is_some_and(|info| {
+                    monitor_id_for_output(info.id, info.name.as_deref(), &*self.windows)
+                        == monitor.id
+                })
             })
             .ok_or(Error::Output(monitor.id))?;
 
@@ -561,6 +562,15 @@ impl LayerOverlay {
     }
 }
 
+fn monitor_id_for_output(
+    global_id: u32,
+    name: Option<&str>,
+    windows: &dyn WaylandWindows,
+) -> MonitorId {
+    name.and_then(|name| windows.output(name))
+        .map_or_else(|| global_id.into(), |status| status.monitor.id)
+}
+
 fn scaled_size(logical: u32, scale: u32) -> u32 {
     let unit = u64::from(SCALE_UNIT);
     let pixels = (u64::from(logical) * u64::from(scale) + unit / 2) / unit;
@@ -587,7 +597,7 @@ impl OutputHandler for WaylandHost {
                 })
         });
         let monitor = MonitorInfo {
-            id: info.id.into(),
+            id: monitor_id_for_output(info.id, info.name.as_deref(), &*self.windows),
             rect: Rect {
                 x: x.into(),
                 y: y.into(),
@@ -731,7 +741,50 @@ impl ProvidesRegistryState for WaylandHost {
 
 #[cfg(test)]
 mod tests {
-    use super::scaled_size;
+    use super::*;
+
+    struct Outputs;
+
+    impl WaylandWindows for Outputs {
+        fn refresh(&mut self) {}
+        fn revision(&self) -> u64 {
+            0
+        }
+        fn known_windows(&self) -> &[WindowInfo] {
+            &[]
+        }
+        fn output(&self, name: &str) -> Option<OutputStatus> {
+            let id = match name {
+                "DP-1" => 3,
+                "HDMI-A-1" => 5,
+                _ => return None,
+            };
+            Some(OutputStatus {
+                monitor: MonitorInfo {
+                    id,
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1920.0,
+                        height: 1080.0,
+                    },
+                    scale: 1.0,
+                },
+                bottom_reserved: 0.0,
+                margins: [0; 4],
+                fullscreen_focused: false,
+            })
+        }
+    }
+
+    #[test]
+    fn maps_wayland_outputs_to_platform_monitor_ids_by_name() {
+        let outputs = Outputs;
+        assert_eq!(monitor_id_for_output(10, Some("DP-1"), &outputs), 3);
+        assert_eq!(monitor_id_for_output(20, Some("HDMI-A-1"), &outputs), 5);
+        assert_eq!(monitor_id_for_output(30, Some("missing"), &outputs), 30);
+        assert_eq!(monitor_id_for_output(30, None, &outputs), 30);
+    }
 
     #[test]
     fn fractional_scale_rounds_to_the_nearest_buffer_pixel() {
