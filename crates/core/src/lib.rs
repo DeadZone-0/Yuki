@@ -412,10 +412,13 @@ impl World {
     }
 
     pub fn clear_piles(&mut self) {
-        self.ground.release(1.0, &mut self.clumps);
+        self.ground.clear();
         for field in &mut self.heightfields {
-            Self::scatter_pile(field, self.time, &mut self.clumps, &mut self.pending_clumps);
+            field.clear();
         }
+        self.clumps.clear();
+        self.pending_clumps.clear();
+        self.snowballs.clear();
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -1098,15 +1101,25 @@ mod tests {
     }
 
     #[test]
-    fn clear_piles_releases_all_piles_into_falling_clumps() {
+    fn clear_piles_discards_all_accumulated_snow() {
         let mut world = world((200, 200), 0);
         world.set_surfaces(&[surface(1, 20.0, 50.0, 0)]);
         world.heightfields[0].deposit(2, mass(10.0));
         world.ground.deposit(10, mass(10.0));
+        world
+            .snowballs_mut()
+            .hold([100.0, 100.0], (9.0, mass(40.0)));
         world.clear_piles();
         assert_eq!(world.heightfields()[0].total_mass(), 0);
         assert_eq!(world.ground().total_mass(), 0);
-        assert!(!world.clumps().is_empty() || !world.pending_clumps.is_empty());
+        assert!(world.clumps().is_empty());
+        assert!(world.pending_clumps.is_empty());
+        assert!(!world.snowballs().is_holding());
+        for _ in 0..240 {
+            world.step(DT);
+        }
+        assert_eq!(world.heightfields()[0].total_mass(), 0);
+        assert_eq!(world.ground().total_mass(), 0);
     }
 
     #[test]

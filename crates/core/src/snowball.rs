@@ -60,6 +60,10 @@ impl Snowballs {
         self.held.is_some()
     }
 
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn carry(&mut self, [x, y]: [f32; 2]) {
         if let Some(ball) = &mut self.held {
             ball.pos = [x, (y - ball.radius).max(ball.radius)];

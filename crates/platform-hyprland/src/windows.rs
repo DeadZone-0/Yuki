@@ -335,7 +335,16 @@ impl Layout {
             let workspace = self
                 .workspaces
                 .iter()
-                .find(|ws| ws.id == client.workspace.id);
+                .find(|ws| ws.id != 0 && ws.id == client.workspace.id)
+                .or_else(|| {
+                    if client.workspace.name.is_empty() {
+                        None
+                    } else {
+                        self.workspaces
+                            .iter()
+                            .find(|ws| ws.name == client.workspace.name)
+                    }
+                });
             let monitor_id = u64::try_from(client.monitor).ok();
             let monitor = self
                 .monitors
@@ -348,9 +357,8 @@ impl Layout {
                 && !client.hidden
                 && client.visible != Some(false)
                 && monitor.is_some_and(|m| {
-                    m.active_workspace.id == client.workspace.id
-                        || (m.special_workspace.id != 0
-                            && m.special_workspace.id == client.workspace.id)
+                    m.active_workspace.matches(&client.workspace)
+                        || m.special_workspace.matches(&client.workspace)
                 });
             let [x, y] = client.at;
             let [width, height] = client.size;
@@ -456,6 +464,7 @@ impl Monitor {
 
 #[derive(Deserialize)]
 struct Workspace {
+    #[serde(default)]
     id: i64,
     name: String,
     monitor: String,
@@ -463,10 +472,16 @@ struct Workspace {
 
 #[derive(Deserialize)]
 struct WorkspaceRef {
-    // Hyprland 0.57+ omits `id` on empty `specialWorkspace`, so default to 0 for older versions.
+    // Hyprland omits `id` for unnumbered workspaces.
     #[serde(default)]
     id: i64,
     name: String,
+}
+
+impl WorkspaceRef {
+    fn matches(&self, other: &Self) -> bool {
+        (self.id != 0 && self.id == other.id) || (!self.name.is_empty() && self.name == other.name)
+    }
 }
 
 #[derive(Deserialize)]
@@ -561,6 +576,104 @@ mod tests {
         assert!(window(3).z_index < window(2).z_index);
         layout.monitors[1].special_workspace.id = 0;
         assert!(!layout.snapshot(vec![scratchpad()]).windows[0].visible);
+    }
+
+    #[test]
+    fn matches_special_workspaces_whose_json_omits_id() {
+        let mut layout = Layout {
+            monitors: serde_json::from_value(json!([
+                {
+                    "id": 0, "name": "DP-1", "x": 0, "y": 0,
+                    "width": 1920, "height": 1080, "scale": 1.0, "transform": 0,
+                    "activeWorkspace": {"id": 1, "name": "1"},
+                    "specialWorkspace": {"name": ""}
+                },
+                {
+                    "id": 1, "name": "DP-2", "x": 1920, "y": 0,
+                    "width": 2560, "height": 1440, "scale": 1.0, "transform": 0,
+                    "activeWorkspace": {"id": 2, "name": "2"},
+                    "specialWorkspace": {"name": "special:test"}
+                }
+            ]))
+            .unwrap(),
+            workspaces: serde_json::from_value(json!([
+                {"id": 1, "name": "1", "monitor": "DP-1"},
+                {"id": 2, "name": "2", "monitor": "DP-2"},
+                {"name": "special:test", "monitor": "DP-2"}
+            ]))
+            .unwrap(),
+        };
+        let client = || -> Client {
+            serde_json::from_value(json!({
+                "address": "0x1", "at": [10, 20], "size": [400, 300],
+                "workspace": {"name": "special:test"}, "monitor": -1,
+                "floating": true, "fullscreen": 0, "class": "test",
+                "mapped": true, "hidden": false, "focusHistoryID": 0
+            }))
+            .unwrap()
+        };
+        let snapshot = layout.snapshot(vec![client()]);
+        let window = &snapshot.windows[0];
+        assert_eq!(window.monitor, 1);
+        assert_eq!(window.workspace, "special:test");
+        assert!(window.visible);
+        assert!(!snapshot.monitors[0].1.fullscreen_focused);
+        assert!(!snapshot.monitors[1].1.fullscreen_focused);
+
+        layout.monitors[1].special_workspace = serde_json::from_value(json!({"name": ""})).unwrap();
+        assert!(!layout.snapshot(vec![client()]).windows[0].visible);
+    }
+
+    #[test]
+    fn keeps_two_monitor_fullscreen_state_separate() {
+        let monitor = |id: u64, name: &str, x: i32, active: i64| {
+            serde_json::from_value(json!({
+                "id": id, "name": name, "x": x, "y": 0,
+                "width": 1920, "height": 1080, "scale": 1.0, "transform": 0,
+                "activeWorkspace": {"id": active, "name": active.to_string()},
+                "specialWorkspace": {"name": ""}
+            }))
+            .unwrap()
+        };
+        let layout = Layout {
+            monitors: vec![monitor(0, "DP-1", 0, 1), monitor(1, "DP-2", 1920, 2)],
+            workspaces: serde_json::from_value(json!([
+                {"id": 1, "name": "1", "monitor": "DP-1"},
+                {"id": 2, "name": "2", "monitor": "DP-2"},
+                {"id": 3, "name": "3", "monitor": "DP-2"}
+            ]))
+            .unwrap(),
+        };
+        let client = |id: u64, monitor: i64, workspace: i64, fullscreen: u8, focus: i32| {
+            serde_json::from_value(json!({
+                "address": format!("0x{id:x}"), "at": [0, 0], "size": [1920, 1080],
+                "workspace": {"id": workspace, "name": workspace.to_string()},
+                "monitor": monitor, "floating": false, "fullscreen": fullscreen,
+                "class": "test", "mapped": true, "hidden": false,
+                "focusHistoryID": focus
+            }))
+            .unwrap()
+        };
+        let snapshot = layout.snapshot(vec![
+            client(1, 1, 2, 0, 0),
+            client(2, 1, 3, 2, 1),
+            client(3, 0, 1, 0, 2),
+        ]);
+        assert_eq!(snapshot.monitors[0].1.monitor.rect.width, 1920.0);
+        assert_eq!(snapshot.monitors[1].1.monitor.rect.width, 1920.0);
+        assert!(!snapshot.windows.iter().find(|w| w.id == 2).unwrap().visible);
+        assert!(snapshot.windows.iter().find(|w| w.id == 1).unwrap().visible);
+        assert!(snapshot.windows.iter().find(|w| w.id == 3).unwrap().visible);
+        assert!(!snapshot.monitors[0].1.fullscreen_focused);
+        assert!(!snapshot.monitors[1].1.fullscreen_focused);
+
+        let snapshot = layout.snapshot(vec![
+            client(1, 1, 2, 0, 0),
+            client(2, 1, 3, 2, 1),
+            client(3, 0, 1, 2, 2),
+        ]);
+        assert!(snapshot.monitors[0].1.fullscreen_focused);
+        assert!(!snapshot.monitors[1].1.fullscreen_focused);
     }
 
     #[test]

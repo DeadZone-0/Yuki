@@ -31,7 +31,7 @@ enum Command {
     Toggle,
     /// Set snowfall intensity.
     Intensity { value: f32 },
-    /// Clear all snow piles.
+    /// Clear all accumulated snow.
     Clear,
 }
 
