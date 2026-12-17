@@ -45,7 +45,7 @@ Control a running instance over its Unix socket (`$XDG_RUNTIME_DIR/yuki.sock`, o
 ```sh
 yuki toggle          # pause or resume snowfall
 yuki intensity 0.5   # multiply flake count live (until next config reload)
-yuki clear           # release all piles in a falling animation
+yuki clear           # clear all accumulated snow
 ```
 <img src="./assets/yuki-footer.svg" alt="" width="100%" />
 ## Configuration
